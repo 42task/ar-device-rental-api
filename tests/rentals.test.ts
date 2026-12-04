@@ -25,7 +25,7 @@ class RentalDb {
       CREATE TABLE ar_user_phone(user_id INTEGER PRIMARY KEY REFERENCES ar_user(id),appid TEXT NOT NULL,identity_id INTEGER,verified_ms INTEGER NOT NULL);
       CREATE TABLE ar_venue(id INTEGER PRIMARY KEY,merchant_id INTEGER NOT NULL,name TEXT,address TEXT DEFAULT '',description TEXT DEFAULT '',status TEXT NOT NULL DEFAULT 'active',use_fee_cents INTEGER NOT NULL,deposit_cents INTEGER NOT NULL,version INTEGER NOT NULL DEFAULT 1);
       INSERT INTO ar_venue(id,merchant_id,name,use_fee_cents,deposit_cents) VALUES(1,1,'场地一',2000,20000),(2,2,'场地二',3000,9000),(3,1,'场地三',3000,10000);
-      CREATE TABLE ar_device(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,sn TEXT,deleted_ms INTEGER,superseded INTEGER NOT NULL DEFAULT 0,current_uuid TEXT GENERATED ALWAYS AS (CASE WHEN superseded=0 THEN CASE WHEN IS_UUID(uuid) THEN LOWER(uuid) ELSE uuid END END) UNIQUE,current_sn TEXT GENERATED ALWAYS AS (CASE WHEN superseded=0 THEN sn END) UNIQUE,current_sn_uuid TEXT GENERATED ALWAYS AS (CASE WHEN superseded=0 AND IS_UUID(sn) THEN LOWER(sn) END),device_type TEXT DEFAULT 'ios',name TEXT,remark_name TEXT NOT NULL DEFAULT '',merchant_id INTEGER NOT NULL DEFAULT 1,venue_id INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE ar_device(id INTEGER PRIMARY KEY AUTOINCREMENT,uuid TEXT,sn TEXT,deleted_ms INTEGER,superseded INTEGER NOT NULL DEFAULT 0,current_uuid TEXT GENERATED ALWAYS AS (CASE WHEN superseded=0 THEN CASE WHEN IS_UUID(uuid) THEN LOWER(uuid) ELSE uuid END END) UNIQUE,current_sn TEXT GENERATED ALWAYS AS (CASE WHEN superseded=0 THEN sn END) UNIQUE,current_sn_uuid TEXT GENERATED ALWAYS AS (CASE WHEN superseded=0 AND IS_UUID(sn) THEN LOWER(sn) END),device_type TEXT DEFAULT 'ios',name TEXT,merchant_id INTEGER NOT NULL DEFAULT 1,venue_id INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
       CREATE TABLE ar_device_retired_identifier(kind TEXT,identifier TEXT,original_identifier TEXT,device_id INTEGER REFERENCES ar_device(id),legacy_i_uuid TEXT GENERATED ALWAYS AS (CASE WHEN kind='sn' AND IS_UUID(identifier) THEN LOWER(identifier) END),PRIMARY KEY(kind,identifier));
       INSERT INTO ar_device(id,uuid,device_type,name) VALUES(7,'${fixtureUuid(7)}','rokid','AR眼镜'),(8,'${fixtureUuid(8)}','ios','设备8');`);
     const mysql = readFileSync(resolve('database/002-rentals.sql'), 'utf8');
@@ -167,8 +167,8 @@ describe('independent AR rental lifecycle', () => {
     const f = fixture(); const actor = f[role];
     const uuid = fixtureUuid(100 + ['manager', 'adminer', 'root'].indexOf(role));
     expect((await f.service.context(actor, uuid)).actions.canCreate).toBe(true);
-    const created = await f.service.createDevice(actor, { venueId: 1, uuid, remarkName: '  前台备用机  ' });
-    expect(created.device.remarkName).toBe('前台备用机');
+    const created = await f.service.createDevice(actor, { venueId: 1, uuid, name: '  前台备用机  ' });
+    expect(created.device.name).toBe('前台备用机');
     await f.service.configure(actor, created.device.id, { enabled: true, version: 0 });
     expect(await f.service.context(f.user, created.device.uuid)).toMatchObject({ state: 'AVAILABLE', pricing: { totalCents: 22000 }, actions: { canRent: true, canConfigure: false } });
     expect((await f.service.devices(actor, { venueId: 1, search: created.device.uuid })).total).toBe(1);
@@ -209,7 +209,7 @@ describe('independent AR rental lifecycle', () => {
     expect(await f.service.context(f.manager, uuid)).toMatchObject({ state: 'UNREGISTERED', device: null, actions: { canCreate: true, canDelete: false } });
     await expect(f.service.deviceQrcode(f.manager, 7)).rejects.toMatchObject({ status: 404 });
     await expect(f.service.configure(f.manager, 7, { enabled: true, version: 1 })).rejects.toMatchObject({ status: 404 });
-    await expect(f.service.updateDeviceRemark(f.adminer, 7, { remarkName: '已删除设备' })).rejects.toMatchObject({ status: 404 });
+    await expect(f.service.updateDevice(f.adminer, 7, { name: '已删除设备' })).rejects.toMatchObject({ status: 404 });
     await expect(f.create(f.user, 'new-rental-after-delete')).rejects.toMatchObject({ status: 404 });
     expect((await f.create()).rental).toMatchObject({ id: order.id, status: 'ENDED' });
     expect((await f.service.get(f.user, order.id)).rental).toMatchObject({ deviceId: 7, uuid, refundStatus: 'SUCCESS' });
@@ -219,24 +219,20 @@ describe('independent AR rental lifecycle', () => {
     expect(await remove()).toEqual({ deleted: true });
     expect(await f.service.context(f.manager, uuid)).toMatchObject({ state: 'DISABLED', device: { id: replacement.device.id }, pricing: { version: 0 } });
   });
-  it('keeps remarks private, makes them searchable, and restricts updates to current adminers and root', async () => {
+  it('uses one name for customers, management search and QR labels without changing the QR URL', async () => {
     const f = fixture();
-    const result = await f.service.createDevice(f.manager, { venueId: 1, uuid: fixtureUuid(200), name: '公开名称', remarkName: '一楼 %_ 备用机' });
+    const uuid = fixtureUuid(200);
+    const result = await f.service.createDevice(f.manager, { venueId: 1, uuid, name: '一楼 %_ 备用机' });
     const deviceId = result.device.id;
-    expect(await f.service.createDevice(f.manager, { venueId: 1, uuid: fixtureUuid(200), remarkName: '不能覆盖' })).toMatchObject({ created: false, device: { remarkName: '一楼 %_ 备用机' } });
-    expect(await f.service.devices(f.manager, { venueId: 1, search: '一楼 %_' })).toMatchObject({ total: 1, items: [{ device: { id: deviceId, remarkName: '一楼 %_ 备用机' } }] });
-    expect((await f.service.context(f.user, fixtureUuid(200))).device).not.toHaveProperty('remarkName');
-    expect((await f.service.context(f.manager, fixtureUuid(200))).actions.canEditDeviceRemark).toBe(false);
-    await expect(f.service.updateDeviceRemark(f.manager, deviceId, { remarkName: '无权修改' })).rejects.toMatchObject({ status: 403 });
-    await expect(f.service.updateDeviceRemark(f.user, deviceId, { remarkName: '无权修改' })).rejects.toMatchObject({ status: 403 });
-    await expect(f.service.updateDeviceRemark(f.adminer, deviceId, { remarkName: '无效\n输入' })).rejects.toMatchObject({ status: 422 });
-    expect(await f.service.updateDeviceRemark(f.adminer, deviceId, { remarkName: '  二楼备用机  ' })).toMatchObject({ device: { name: '公开名称', remarkName: '二楼备用机' } });
-    expect(await f.service.deviceQrcode(f.manager, deviceId)).toMatchObject({ device: { remarkName: '二楼备用机' } });
-    expect((await f.service.context(f.adminer, fixtureUuid(200))).actions.canEditDeviceRemark).toBe(true);
-    await f.db.execute("UPDATE ar_user SET role='manager' WHERE id=?", [f.adminer.user.id]);
-    await expect(f.service.updateDeviceRemark(f.adminer, deviceId, { remarkName: '权限已撤销' })).rejects.toMatchObject({ status: 403 });
-    expect(await f.service.updateDeviceRemark(f.root, deviceId, { remarkName: '' })).toMatchObject({ device: { name: '公开名称', remarkName: '' } });
-    expect(await f.service.deviceQrcode(f.manager, deviceId)).toMatchObject({ device: { remarkName: '' } });
+    expect(await f.service.createDevice(f.manager, { venueId: 1, uuid, name: '不能覆盖' })).toMatchObject({ created: false, device: { name: '一楼 %_ 备用机' } });
+    expect(await f.service.devices(f.manager, { venueId: 1, search: '一楼 %_' })).toMatchObject({ total: 1, items: [{ device: { id: deviceId, name: '一楼 %_ 备用机' } }] });
+    expect((await f.service.context(f.user, uuid)).device.name).toBe('一楼 %_ 备用机');
+    await expect(f.service.updateDevice(f.user, deviceId, { name: '无权修改' })).rejects.toMatchObject({ status: 403 });
+    await expect(f.service.updateDevice(f.manager, deviceId, { name: '无效\n输入' })).rejects.toMatchObject({ status: 422 });
+    const originalQr = await f.service.deviceQrcode(f.manager, deviceId);
+    expect(await f.service.updateDevice(f.manager, deviceId, { name: '  二楼备用机  ' })).toMatchObject({ device: { name: '二楼备用机' }, requiresNewQr: false });
+    expect(await f.service.deviceQrcode(f.manager, deviceId)).toMatchObject({ device: { name: '二楼备用机' }, url: originalQr.url, qr: originalQr.qr });
+    expect((await f.service.context(f.user, uuid)).device.name).toBe('二楼备用机');
     expect(await f.db.one('SELECT * FROM ar_rental_config WHERE device_id=?', [deviceId])).toBeNull();
   });
   it('retains device capabilities when a system administrator is demoted to device manager', async () => {
@@ -643,8 +639,9 @@ describe('independent AR rental lifecycle', () => {
     registerRentals(router, f.services, { ...f.options, authenticate });
     const route = router.routes.find(route => route.method === 'GET' && route.path === '/v2/rental/devices/context')!;
     await expect(route.handler({ query: { uuid: fixtureUuid(7) }, res: { setHeader() {} } } as any)).rejects.toThrow('unauthorized');
-    const remark = router.routes.find(route => route.method === 'PATCH' && route.path === '/v2/rental/devices/:id/remark')!;
-    await expect(remark.handler({ params: { id: '7' }, body: { remarkName: '测试备注' }, res: { setHeader() {} } } as any)).rejects.toThrow('unauthorized');
+    const update = router.routes.find(route => route.method === 'PATCH' && route.path === '/v2/rental/devices/:id')!;
+    await expect(update.handler({ params: { id: '7' }, body: { name: '测试设备' }, res: { setHeader() {} } } as any)).rejects.toThrow('unauthorized');
+    expect(router.routes.some(route => route.path === '/v2/rental/devices/:id/remark')).toBe(false);
     f.payment.notification.mockRejectedValueOnce(new Error('invalid signature'));
     await expect(f.service.paymentNotification({ req: { rawBody: '{}', headers: {} } } as any)).rejects.toThrow('invalid signature');
     expect(f.payment.payment).not.toHaveBeenCalled();
@@ -980,13 +977,13 @@ describe('admin device QR generation', () => {
 });
 
 describe('shared mini-program merchant rentals', () => {
-  it('updates remarks only in the authorized merchant scope', async () => {
+  it('updates device names only in the authorized merchant scope', async () => {
     const f = merchantFixture(true);
     const adminer = { ...f.manager, user: { ...f.manager.user, id: f.first.adminer.user.id, role: 'adminer' } };
-    await expect(f.a(() => f.service.updateDeviceRemark(adminer, 9, { remarkName: '越权备注' }))).rejects.toMatchObject({ status: 404 });
-    await expect(f.b(() => f.service.updateDeviceRemark(adminer, 9, { remarkName: '越权备注' }))).rejects.toMatchObject({ status: 403 });
-    expect((await f.a(() => f.service.updateDeviceRemark(adminer, 7, { remarkName: '第一商户备注' }))).device.remarkName).toBe('第一商户备注');
-    expect((await f.b(() => f.service.updateDeviceRemark({ ...f.root, merchantId: 2 }, 9, { remarkName: '第二商户备注' }))).device.remarkName).toBe('第二商户备注');
+    await expect(f.a(() => f.service.updateDevice(adminer, 9, { name: '越权设备名' }))).rejects.toMatchObject({ status: 404 });
+    await expect(f.b(() => f.service.updateDevice(adminer, 9, { name: '越权设备名' }))).rejects.toMatchObject({ status: 403 });
+    expect((await f.a(() => f.service.updateDevice(adminer, 7, { name: '第一商户设备' }))).device.name).toBe('第一商户设备');
+    expect((await f.b(() => f.service.updateDevice({ ...f.root, merchantId: 2 }, 9, { name: '第二商户设备' }))).device.name).toBe('第二商户设备');
   });
   it('keeps different mini-program identities isolated when merchant resolution is enabled', async () => {
     const f = merchantFixture(); await f.configure();

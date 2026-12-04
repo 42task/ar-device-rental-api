@@ -54,10 +54,10 @@ function fixture(role = 'root') {
     return element;
   }, createElementNS: (namespaceURI, tag) => Object.assign(new Element(tag), { namespaceURI }), createTextNode: text => new Element('#text', text), querySelector: selector => body.querySelector(selector), querySelectorAll: selector => body.querySelectorAll(selector), title: '' };
   const calls = [], fetches = [], replies = [], windowEvents = new Map();
-  const location = { origin: 'https://admin.example.test' }; let hash = '#overview';
-  Object.defineProperty(location, 'hash', { get: () => hash, set: value => { hash = '#' + String(value).replace(/^#/, ''); } });
+  const location = new URL('https://admin.example.test/admin/#overview');
+  const history = { state: null, replaceState(state, _title, href) { this.state = state; location.href = href; } };
   const window = { addEventListener: (type, handler) => windowEvents.set(type, handler), printCalls: 0, print() { this.printCalls++; } };
-  const context = vm.createContext({ document, window, location, URL, URLSearchParams, setTimeout: () => 0, clearTimeout() {}, fetch: async (path, options = {}) => { fetches.push({ path, ...options }); if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) }; calls.push({ path, ...options }); return { ok: true, json: async () => replies.length ? replies.shift() : path.startsWith('/api/v2/rental/admin/venues') ? { items: [{ id: 11, name: 'Synthetic venue', status: 'active', useFeeCents: 2000, depositCents: 10000, version: 3 }] } : ({ id: 11, role: JSON.parse(options.body || '{}').role }) }; }, pageLoads: 0 });
+  const context = vm.createContext({ document, window, location, history, URL, URLSearchParams, setTimeout: () => 0, clearTimeout() {}, fetch: async (path, options = {}) => { fetches.push({ path, ...options }); if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) }; calls.push({ path, ...options }); return { ok: true, json: async () => replies.length ? replies.shift() : path.startsWith('/api/v2/rental/admin/venues') ? { items: [{ id: 11, name: 'Synthetic venue', status: 'active', useFeeCents: 2000, depositCents: 10000, version: 3 }] } : ({ id: 11, role: JSON.parse(options.body || '{}').role }) }; }, pageLoads: 0 });
   vm.runInContext(source.replace(/\nboot\(\);\s*$/, '') + '\nconst originalLoadPage = loadPage; loadPage = () => { pageLoads++; }; globalThis.spec = { loadPage: originalLoadPage, useRealPages: () => { loadPage = originalLoadPage; }, heading, renderMerchants, renderMerchantContext, selectManagementMerchant, openMerchantVenues, refreshMerchants, managementMerchantId, managementMerchant, renderBranding, checkedBranding, venueAppearanceDialog, canManageBranding, canOpenPage, setPage: page => { state.page = page; }, api, merchantDialog, transferDialog, createDeviceDialog, configureDialog, venueDialog, renderVenues, renderToolbar, canManageVenues, canUseAdmin, canManageUsers, assignableRoles, roleLabel, completeLogin, boot, shell, deviceRow, deviceQrDialog, userRow, roleDialog, setContext: (merchant, merchants = []) => { state.merchantGeneration++; state.merchant = merchant; state.merchantId = merchant?.id || null; state.merchants = merchants; }, setUser: value => { state.user = value; }, advanceLogin: () => { state.loginGeneration++; }, getUser: () => state.user, getPage: () => state.page, getUserScope: () => state.filters.users.scope };', context);
   context.spec.setUser({ id: 10, role });
   return { context, spec: context.spec, document, app, calls, fetches, replies, windowEvents };
@@ -393,8 +393,7 @@ for (const invalidation of ['merchant', 'actor', 'login', 'close']) {
 
 console.log('Four-role sessions, navigation, protected rows and role-change forms verified with isolated fixtures.');
 
-// Root enters the session's default merchant before the merchant list finishes loading.
-// Both QR login and restoring the cookie session use that same initial scope.
+// A bare URL uses the session's default merchant. A selected merchant survives a reload.
 for (const entryPoint of ['login', 'session']) {
   const f = fixture('root'), first = { id: 1, code: 'default', name: '默认商户', status: 'active' }, second = { id: 2, code: 'second', name: 'Second', status: 'active' };
   const session = { user: { id: 10, role: 'root', merchantId: null }, managementMerchant: null, merchant: first };
@@ -418,12 +417,80 @@ for (const entryPoint of ['login', 'session']) {
   select.value = '2'; await select.emit('change');
   await f.spec.refreshMerchants();
   assert.equal(f.spec.managementMerchantId(), 2);
+  assert.equal(f.context.location.searchParams.get('merchantId'), '2');
+  assert.equal(f.context.location.hash, '#overview');
   assert.equal(f.app.querySelector('#merchant-context').querySelector('select').value, '2');
   assert.equal(f.calls.filter(call => call.path.endsWith('/admin/overview')).at(-1).headers['X-Merchant-Id'], '2');
   await f.spec.boot(); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.spec.managementMerchantId(), 1);
-  assert.equal(f.app.querySelector('#merchant-context').querySelector('select').value, '1');
-  assert.equal(f.calls.filter(call => call.path.endsWith('/admin/overview')).at(-1).headers['X-Merchant-Id'], '1');
+  assert.equal(f.spec.managementMerchantId(), 2);
+  assert.equal(f.app.querySelector('#merchant-context').querySelector('select').value, '2');
+  assert.equal(f.calls.filter(call => call.path.endsWith('/admin/overview')).at(-1).headers['X-Merchant-Id'], '2');
+}
+
+// A fresh tab or QR login resolves the linked merchant before loading a scoped page.
+for (const entryPoint of ['login', 'session']) {
+  const f = fixture('root'), list = deferred(), requested = deferred();
+  const first = { id: 1, name: 'Entry merchant' }, second = { id: 2, name: 'Linked merchant' };
+  const session = { user: { id: 10, role: 'root' }, merchant: first };
+  f.context.location.search = '?view=compact&merchantId=2';
+  f.context.location.hash = '#venues';
+  f.context.fetch = async (path, options = {}) => {
+    f.calls.push({ path, ...options });
+    if (path.endsWith('/admin/merchants')) { requested.resolve(); await list.promise; return { ok: true, json: async () => ({ items: [first, second] }) }; }
+    const response = path.endsWith('/auth/session') ? session : path.endsWith('/admin/venues') ? { items: [] } : path.endsWith('/admin/overview') ? { merchant: first } : { currentClientProtocol: 2, minClientProtocol: 2 };
+    return { ok: true, json: async () => response };
+  };
+  f.spec.useRealPages();
+  const opening = entryPoint === 'login' ? f.spec.completeLogin(session, () => true) : f.spec.boot();
+  await requested.promise;
+  assert.equal(f.calls.some(call => call.path.endsWith('/admin/venues')), false);
+  list.resolve(); await opening;
+  assert.equal(f.app.querySelector('h1').textContent, 'Linked merchant / 场地');
+  assert.equal(f.calls.find(call => call.path.endsWith('/admin/venues')).headers['X-Merchant-Id'], '2');
+  assert.equal(f.context.location.searchParams.get('view'), 'compact');
+
+  f.context.location.searchParams.set('merchantId', '1');
+  await f.windowEvents.get('popstate')();
+  assert.equal(f.app.querySelector('h1').textContent, 'Entry merchant / 场地');
+  assert.equal(f.calls.filter(call => call.path.endsWith('/admin/venues')).at(-1).headers['X-Merchant-Id'], '1');
+
+  f.context.location.hash = '';
+  await f.windowEvents.get('popstate')();
+  await f.windowEvents.get('hashchange')();
+  assert.equal(f.app.querySelector('h1').textContent, '运营总览');
+  assert.equal(f.calls.filter(call => call.path.endsWith('/admin/overview')).length, 1);
+}
+
+// An unavailable link opens without a scope. A temporary lookup failure leaves the link available for retry.
+for (const query of ['merchantId=99', 'merchantId=1&merchantId=2', 'merchantId=2']) {
+  const f = fixture('root'), merchant = { id: 1, name: 'Entry merchant' };
+  const session = { user: { id: 10, role: 'root' }, merchant };
+  let failList = query === 'merchantId=2';
+  f.context.location.search = query;
+  f.context.location.hash = '#venues';
+  f.context.fetch = async (path, options = {}) => {
+    f.calls.push({ path, ...options });
+    if (path.endsWith('/admin/merchants')) {
+      if (failList) throw new Error('Synthetic network failure');
+      return { ok: true, json: async () => ({ items: [merchant, { id: 2, name: 'Linked merchant' }] }) };
+    }
+    const response = path.endsWith('/auth/session') ? session : path.endsWith('/admin/venues') ? { items: [] } : { currentClientProtocol: 2, minClientProtocol: 2 };
+    return { ok: true, json: async () => response };
+  };
+  f.spec.useRealPages();
+  await f.spec.completeLogin(session, () => true);
+  assert.equal(f.calls.some(call => call.path.endsWith('/admin/venues')), false);
+  if (query === 'merchantId=2') {
+    assert.equal(f.context.location.search, '?merchantId=2');
+    failList = false;
+    await f.app.querySelectorAll('button').find(node => node.textContent === '重新连接').emit('click');
+    assert.equal(f.app.querySelector('h1').textContent, 'Linked merchant / 场地');
+    assert.equal(f.calls.find(call => call.path.endsWith('/admin/venues')).headers['X-Merchant-Id'], '2');
+  } else {
+    assert.equal(f.context.location.search, '');
+    assert.equal(f.spec.managementMerchantId(), null);
+    assert.match(f.app.textContent, /请先选择所属商户/);
+  }
 }
 {
   const f = fixture('adminer');
@@ -490,7 +557,7 @@ async function until(condition) {
   assert.match(f.app.textContent, /当前景点：North scenic venue/); assert.equal(f.app.querySelector('.device-summary'), null); assert.equal(f.calls.some(call => call.path.endsWith('/overview')), false);
   assert.deepEqual(f.app.querySelector('.devices-table thead').querySelectorAll('th').slice(0, 4).map(node => node.textContent), ['设备', 'UUID', 'SN', '设备型号']);
   const searchForm = f.app.querySelector('.search-form'), search = searchForm.querySelector('input');
-  assert.equal(search.getAttribute('aria-label'), '搜索设备名称、备注、UUID 或 SN');
+  assert.equal(search.getAttribute('aria-label'), '搜索设备名称、UUID 或 SN');
   search.value = ' ' + deviceSn + ' '; await searchForm.emit('submit');
   await until(() => !!f.app.querySelector('.devices-table'));
   let query = new URL(f.calls.filter(call => call.path.includes('/devices?')).at(-1).path, f.context.location.origin).searchParams;
@@ -833,14 +900,16 @@ for (const [role, identifiers] of [
   assert.ok(uuid && sn);
   assert.equal(!!uuid.required, false); assert.equal(!!sn.required, false);
   assert.equal(sn.inputMode, 'numeric'); assert.match(form.textContent, /8-4-4-4-12.*16 位数字/);
-  merchantField(form, '设备名称').value = 'Synthetic device';
+  const name = merchantField(form, '设备名称');
+  assert.equal(name.required, true);
+  assert.match(form.textContent, /用于租赁页面、新订单和新生成的二维码标签/);
+  name.value = '  Synthetic device  ';
   uuid.value = identifiers.uuid ? ' ' + identifiers.uuid + ' ' : '';
   sn.value = identifiers.sn ? ' ' + identifiers.sn + ' ' : '';
-  merchantField(form, '备注名称（选填）').value = '  一楼备用机  ';
   f.replies.push({ created: true }); await form.emit('submit');
   const created = f.calls.find(call => call.method === 'POST');
   assert.equal(created?.path, '/api/v2/rental/devices'); assert.equal(created.headers['X-Merchant-Id'], '2');
-  assert.deepEqual(JSON.parse(created.body), { name: 'Synthetic device', ...identifiers, type: 'Rokid Studio2', venueId: 11, remarkName: '一楼备用机' });
+  assert.deepEqual(JSON.parse(created.body), { name: 'Synthetic device', ...identifiers, type: 'Rokid Studio2', venueId: 11 });
 }
 
 // Whitespace is empty and a mistyped UUID must be corrected even when SN is present.
@@ -864,7 +933,7 @@ for (const [role, identifiers] of [
   assert.equal(dialog.open, true); assert.equal(submit.disabled, false);
 }
 
-const removableDevice = { device: { id: 7, uuid: 'delete-test', merchantId: 1, venueName: '测试场地', remarkName: '一楼备用机' }, actions: { canDelete: true } };
+const removableDevice = { device: { id: 7, uuid: 'delete-test', merchantId: 1, venueName: '测试场地', name: '一楼 01 号机' }, actions: { canDelete: true } };
 function deleteDeviceButton(f, item = removableDevice) {
   return f.spec.deviceRow(item).querySelectorAll('button').find(button => button.textContent === '删除');
 }
@@ -885,7 +954,7 @@ for (const [role, identifiers] of [
   if (!remove) continue;
   await remove.emit('click');
   let { dialog, form, submit } = controls(f);
-  assert.match(dialog.textContent, /一楼备用机.*First.*测试场地/);
+  assert.match(dialog.textContent, /一楼 01 号机.*First.*测试场地/);
   const details = dialog.querySelector('.details').children;
   for (const [label, expected] of [['设备 UUID', identifiers.uuid], ['设备 SN', identifiers.sn]]) {
     const key = details.findIndex(node => node.textContent === label);
@@ -946,7 +1015,6 @@ console.log('Device deletion role, confirmation, refusal and merchant scope veri
   const { form } = controls(f);
   merchantField(form, '设备名称').value = 'Synthetic device';
   merchantField(form, '设备 SN').value = deviceSn;
-  merchantField(form, '备注名称（选填）').value = '一楼备用机';
   const check = deferred(), started = deferred();
   f.context.fetch = async (path, options = {}) => {
     if (path.endsWith('/rental/capabilities')) { started.resolve(); return check.promise; }
@@ -960,14 +1028,14 @@ console.log('Device deletion role, confirmation, refusal and merchant scope veri
   assert.equal(f.document.querySelector('.toast'), null);
 }
 
-const editableDevice = { id: 7, uuid: registeredUuid, merchantId: 1, venueId: 21, venueName: '测试场地', name: '公开名称', type: 'Rokid Studio2', remarkName: '一楼备用机' };
+const editableDevice = { id: 7, uuid: registeredUuid, merchantId: 1, venueId: 21, venueName: '测试场地', name: '公开名称', type: 'Rokid Studio2' };
 const editDeviceButton = (f, device = editableDevice) => f.spec.deviceRow({ device }).querySelectorAll('button').find(button => button.textContent === '编辑');
 
-// All staff roles can edit device basics. Only adminer/root can update the remark.
+// All staff roles can edit the device name and other metadata in scope.
 for (const [role, device, changes, payload] of [
-  ['manager', { ...editableDevice, uuid: null, sn: deviceSn, type: 'Legacy headset' }, { uuid: registeredUuid, sn: '' }, { uuid: registeredUuid, sn: null }],
-  ['adminer', editableDevice, { sn: deviceSn, remarkName: '' }, { sn: deviceSn, remarkName: '' }],
-  ['root', { ...editableDevice, sn: deviceSn }, { uuid: '', type: 'Rokid Studio3', remarkName: '二楼备用机' }, { uuid: null, type: 'Rokid Studio3', remarkName: '二楼备用机' }],
+  ['manager', { ...editableDevice, uuid: null, sn: deviceSn, type: 'Legacy headset' }, { uuid: registeredUuid, sn: '', name: '  01 号机  ' }, { uuid: registeredUuid, sn: null, name: '01 号机' }],
+  ['adminer', editableDevice, { sn: deviceSn }, { sn: deviceSn }],
+  ['root', { ...editableDevice, sn: deviceSn }, { uuid: '', type: 'Rokid Studio3', name: '02 号机' }, { uuid: null, type: 'Rokid Studio3', name: '02 号机' }],
 ]) {
   const f = fixture(role), { first } = roleMerchantContext(f);
   f.spec.setUser({ id: 10, role, merchantId: first.id });
@@ -981,12 +1049,11 @@ for (const [role, device, changes, payload] of [
   await editDeviceButton(f, device).emit('click');
   const { dialog, form } = controls(f);
   assert.match(dialog.textContent, /编辑设备 #7.*First.*测试场地/);
-  const fields = { uuid: merchantField(form, '设备 UUID'), sn: merchantField(form, '设备 SN'), type: merchantField(form, '设备类型'), remarkName: merchantField(form, '备注名称') };
+  const fields = { uuid: merchantField(form, '设备 UUID'), sn: merchantField(form, '设备 SN'), type: merchantField(form, '设备类型'), name: merchantField(form, '设备名称') };
   assert.equal(fields.uuid.value, device.uuid ?? ''); assert.equal(fields.sn.value, device.sn ?? '');
-  assert.equal(merchantField(form, '设备名称').value, device.name);
+  assert.equal(fields.name.value, device.name);
   assert.equal(fields.type.value, device.type);
   assert.ok(fields.type.querySelectorAll('option').some(option => option.value === device.type));
-  assert.equal(fields.remarkName?.value ?? null, role === 'manager' ? null : device.remarkName);
   for (const [key, value] of Object.entries(changes)) fields[key].value = value;
   f.replies.push({ device }); await form.emit('submit');
   const saved = f.calls.find(call => call.method === 'PATCH');
@@ -1027,14 +1094,31 @@ for (const [label, device, invalid, errorPattern] of [
 }
 
 // The device name, UUID and SN occupy independent columns for every identifier pair.
-for (const [uuid, sn, remarkName] of [[registeredUuid, null, ''], [null, deviceSn, ''], [registeredUuid, deviceSn, '测试备注']]) {
+for (const [uuid, sn] of [[registeredUuid, null], [null, deviceSn], [registeredUuid, deviceSn]]) {
   const f = fixture('root');
-  const row = f.spec.deviceRow({ device: { uuid, sn, name: '设备名称', remarkName } });
-  assert.equal(row.children[0].textContent, remarkName || '设备名称');
+  const row = f.spec.deviceRow({ device: { uuid, sn, name: '02 号机' } });
+  assert.equal(row.children[0].textContent, '02 号机');
   assert.equal(row.children[1].textContent, uuid ?? '—');
   assert.equal(row.children[2].textContent, sn ?? '—');
   assert.ok(row.children[1].classList.contains('device-uuid'));
   assert.ok(row.children[2].classList.contains('device-sn'));
+}
+
+// Transitional list responses can put the SN in the old UUID field.
+for (const uuid of [null, registeredUuid]) {
+  const f = fixture('root'); roleMerchantContext(f); f.spec.setPage('devices');
+  const device = { ...editableDevice, uuid: uuid ?? deviceSn, registeredUuid: uuid, sn: deviceSn };
+  const row = f.spec.deviceRow({ device });
+  assert.equal(row.querySelector('.device-uuid').textContent, uuid ?? '—');
+  assert.equal(row.querySelector('.device-sn').textContent, deviceSn);
+
+  await editDeviceButton(f, device).emit('click');
+  const { form } = controls(f);
+  assert.equal(merchantField(form, '设备 UUID').value, uuid ?? '');
+  assert.equal(merchantField(form, '设备 SN').value, deviceSn);
+  merchantField(form, '设备名称').value = '修改后设备名';
+  f.replies.push({ device }); await form.emit('submit');
+  assert.deepEqual(JSON.parse(f.calls.find(call => call.method === 'PATCH').body), { name: '修改后设备名' });
 }
 
 // A delayed edit cannot refresh the list or expire a newer session after the scope changes.
@@ -1043,7 +1127,7 @@ for (const expired of [false, true]) {
   f.spec.setPage('devices');
   await editDeviceButton(f).emit('click');
   const { form } = controls(f), response = deferred(), started = deferred();
-  merchantField(form, '备注名称').value = '二楼备用机';
+  merchantField(form, '设备名称').value = '02 号机';
   f.context.fetch = async (path, options = {}) => {
     if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) };
     f.calls.push({ path, ...options }); started.resolve(); return response.promise;
@@ -1052,14 +1136,14 @@ for (const expired of [false, true]) {
   f.spec.selectManagementMerchant(second);
   const newUser = { id: 11, role: 'root' };
   f.spec.advanceLogin(); f.spec.setUser(newUser);
-  response.resolve(expired ? expiredSessionReply() : { ok: true, json: async () => ({ device: { id: 7, remarkName: '二楼备用机' } }) });
+  response.resolve(expired ? expiredSessionReply() : { ok: true, json: async () => ({ device: { id: 7, name: '02 号机' } }) });
   await submission;
   assert.equal(f.spec.getUser(), newUser);
   assert.equal(f.calls.find(call => call.method === 'PATCH').headers['X-Merchant-Id'], String(first.id));
   assert.equal(f.context.pageLoads, 0);
   assert.equal(f.document.querySelector('.toast'), null);
 }
-console.log('Device UUID/SN validation and display, partial editing, remark permissions and delayed-response isolation verified.');
+console.log('Device name and UUID/SN validation and display, partial editing and delayed-response isolation verified.');
 
 // A transfer cannot accidentally be submitted after the operation context changes.
 {
@@ -1144,6 +1228,7 @@ const syntheticVenue = { id: 11, merchantId: 2, name: 'Synthetic venue', address
   await card.querySelectorAll('button').find(node => node.textContent === '管理场地').emit('click');
   assert.equal(f.spec.managementMerchantId(), 2); assert.equal(f.app.querySelector('#merchant-context').querySelector('select').value, '2');
   assert.equal(f.app.querySelector('.nav-merchant-scope').textContent, 'Second · second');
+  assert.equal(f.context.location.searchParams.get('merchantId'), '2');
   assert.equal(f.context.location.hash, '#venues'); await f.windowEvents.get('hashchange')();
   assert.equal(f.app.querySelector('.breadcrumb').textContent, '商户管理 / Second / 场地');
   assert.equal(f.app.querySelector('h1').textContent, 'Second / 场地');
@@ -1159,9 +1244,11 @@ const syntheticVenue = { id: 11, merchantId: 2, name: 'Synthetic venue', address
 // Both staff roles take their scope from managementMerchant and cannot switch merchants.
 for (const role of ['adminer', 'manager']) {
   const f = fixture(role), own = { id: 2, code: 'own', name: 'Own merchant' }, other = { id: 3, code: 'other', name: 'Other merchant' };
+  f.context.location.searchParams.set('merchantId', '3');
   f.spec.completeLogin({ user: { id: 10, role, merchantId: 99 }, managementMerchant: own, merchant: { id: 1, name: 'Entry legacy alias' } }, () => true);
   f.spec.setContext(other, [other]); f.spec.renderMerchantContext();
   assert.equal(f.spec.managementMerchantId(), 2); assert.equal(f.app.querySelector('#merchant-context').querySelector('select'), null);
+  assert.equal(f.context.location.searchParams.get('merchantId'), '2');
   assert.match(f.app.querySelector('#merchant-context').textContent, /Own merchant/);
   assert.equal(f.app.querySelector('.nav-merchant-scope').textContent, 'Own merchant · own');
   f.spec.useRealPages(); f.spec.setPage('merchants'); await f.spec.loadPage();
@@ -1354,10 +1441,10 @@ console.log('Transfer venue scope, unavailable targets and delayed target respon
 }
 console.log('Protocol gating, complete payment-credential recovery and employee/platform scopes verified.');
 
-const qrDevice = { id: 7, uuid: registeredUuid, name: 'Public device name', remarkName: '登记时的备注', type: 'Rokid Studio2', merchantId: 2, merchantName: 'Synthetic merchant', venueName: 'Synthetic venue' };
-const qrPath = kind => '/api/v2/rental/admin/devices/7/qrcode?identifier=' + kind;
-const currentQrRemark = '一楼 <备用机> & 头显';
-const qrReply = () => ({ device: { ...qrDevice, remarkName: currentQrRemark }, url: 'https://d.4mr.cn/d?i=' + registeredUuid + '&t=rs2', qr: { size: 21, modules: '1' + '0'.repeat(440) } });
+const qrDevice = { id: 7, uuid: registeredUuid, name: 'Public device name', type: 'Rokid Studio2', merchantId: 2, merchantName: 'Synthetic merchant', venueName: 'Synthetic venue' };
+const qrPath = kind => '/api/v2/rental/admin/devices/7/qrcode?identifier=' + kind + '&format=typed';
+const currentQrName = '一楼 <备用机> & 头显';
+const qrReply = () => ({ device: { ...qrDevice, name: currentQrName }, url: 'https://d.4mr.cn/d?i=' + registeredUuid + '&t=rs2', qr: { size: 21, modules: '1' + '0'.repeat(440) } });
 const qrButton = (dialog, label) => dialog.querySelectorAll('button').find(node => node.textContent === label);
 function qrFixture(role = 'root') {
   const f = fixture(role);
@@ -1382,7 +1469,8 @@ for (const role of ['manager', 'adminer', 'root']) {
   assert.equal(label.querySelector('img'), null); assert.equal(label.querySelector('script'), null);
   const svg = label.querySelector('svg');
   assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
-  assert.deepEqual(svg.children.slice(1).map(node => node.textContent), [currentQrRemark, '', 'UUID：' + qrDevice.uuid]);
+  assert.deepEqual(svg.children.slice(1).map(node => node.textContent), [currentQrName, '', 'UUID：' + qrDevice.uuid]);
+  assert.match(svg.getAttribute('aria-label'), /设备名称/);
   for (const label of ['打印标签', '下载 PNG', '下载 SVG']) assert.equal(qrButton(dialog, label).disabled, false);
   await qrButton(dialog, '打印标签').emit('click'); assert.equal(f.context.window.printCalls, 1);
   assert.equal(dialog.classList.contains('device-qr-print-target'), true); assert.ok(f.document.title.includes(qrDevice.uuid));
@@ -1439,6 +1527,23 @@ for (const [identifiers, parameter, kind, identifier, fileIdentifier] of [
   assert.deepEqual(downloads, ['device-7-' + kind.toLowerCase() + '-' + fileIdentifier + '.svg']);
 }
 
+// The transitional API chooses the registered identifier and returns a typed link on request.
+for (const uuid of [null, registeredUuid]) {
+  const f = qrFixture(), kind = uuid ? 'UUID' : 'SN', identifier = uuid ?? deviceSn;
+  const device = { ...qrDevice, uuid: uuid ?? deviceSn, registeredUuid: uuid, sn: deviceSn };
+  const parameter = uuid ? 'i' : 's';
+  const url = 'https://d.4mr.cn/d?' + parameter + '=' + identifier + '&t=rs2';
+  f.replies.push({ ...qrReply(), device, url });
+
+  await f.spec.deviceQrDialog({ device });
+  const dialog = f.document.querySelector('.device-qr-dialog');
+  assert.equal(dialog.querySelector('select'), null);
+  assert.equal(f.calls.at(-1).path, qrPath(kind.toLowerCase()));
+  assert.equal(dialog.querySelector('.device-qr-identifier')?.textContent, kind + '：' + identifier);
+  assert.equal(dialog.querySelector('.device-qr-link input').value, url);
+  assert.equal(qrButton(dialog, '打印标签').disabled, false);
+}
+
 // Selecting SN discards an older UUID preview that arrives late.
 {
   const f = qrFixture(), device = { ...qrDevice, sn: deviceSn }, previous = deferred();
@@ -1451,24 +1556,24 @@ for (const [identifiers, parameter, kind, identifier, fileIdentifier] of [
   assert.equal(dialog.querySelector('.device-qr-identifier').textContent, 'SN：' + deviceSn);
 }
 
-// Older API responses can use the list remark; a cleared remark from the current API takes precedence.
-for (const [returned, expected] of [[undefined, qrDevice.remarkName], ['', null], ['  ', null]]) {
-  const f = qrFixture(), reply = qrReply(); reply.device.remarkName = returned; f.replies.push(reply);
+// A response without the name can fall back to the device name already in the list.
+{
+  const f = qrFixture(), reply = qrReply(); delete reply.device.name; f.replies.push(reply);
   await f.spec.deviceQrDialog({ device: qrDevice });
   const svg = f.document.querySelector('.device-qr-code');
-  assert.equal(svg.querySelector('.device-qr-remark')?.textContent ?? null, expected);
+  assert.equal(svg.querySelector('.device-qr-name').textContent, qrDevice.name);
   assert.equal(svg.querySelector('.device-qr-identifier').textContent, 'UUID：' + qrDevice.uuid);
 }
 
 {
   const f = qrFixture(), reply = qrReply();
-  reply.device.remarkName = '景区东门备用设备'.repeat(20);
+  reply.device.name = '景区东门备用设备'.repeat(20);
   reply.device.uuid = null;
   reply.device.sn = 'long-equipment-id-'.repeat(10);
   reply.url = 'https://d.4mr.cn/d?s=' + reply.device.sn;
   f.replies.push(reply); await f.spec.deviceQrDialog({ device: reply.device });
   const svg = f.document.querySelector('.device-qr-code');
-  for (const [className, value] of [['.device-qr-remark', reply.device.remarkName], ['.device-qr-identifier', 'SN：' + reply.device.sn]]) {
+  for (const [className, value] of [['.device-qr-name', reply.device.name], ['.device-qr-identifier', 'SN：' + reply.device.sn]]) {
     const block = svg.querySelector(className);
     assert.ok(block.children.length > 1);
     assert.equal(block.textContent, value);

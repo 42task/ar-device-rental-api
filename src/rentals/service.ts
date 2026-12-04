@@ -3,7 +3,7 @@ import type { Context, Row, Services } from '../core/contracts';
 import type { Database } from '../core/database';
 import { ApiError } from '../core/errors';
 import { hasDeviceManagement, requireManager, requireRoot } from '../core/roles';
-import { DeviceService, deviceRemarkName, deviceSn, deviceUuid, isNewDeviceSn } from '../devices/service';
+import { DeviceService, deviceSn, deviceUuid, isNewDeviceSn } from '../devices/service';
 import { updatedDeviceMetadata } from '../devices/metadata';
 import { updateDeviceIdentifierClaims, type DeviceIdentifierKind } from '../devices/identifiers';
 import { rentalOrderNumber, rentalRefundNumber } from './numbers';
@@ -30,10 +30,6 @@ const requestKey = (value: unknown): string => {
   return value;
 };
 const manager = (principal: RentalPrincipal) => hasDeviceManagement(principal.user);
-const canEditDeviceRemark = (user: Row | null): boolean => user?.role === 'adminer' || user?.role === 'root';
-function requireDeviceRemarkEditor(user: Row): void {
-  if (!canEditDeviceRemark(user)) throw new ApiError(403, '仅商户管理员或 root 可以修改设备备注名称');
-}
 const pagination = (query: Row): { page: number; pageSize: number } => {
   const requested = Number(query.page), size = Number(query.pageSize || query['per-page'] || 20);
   const page = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 10000000) : 1;
@@ -157,9 +153,9 @@ export class RentalService {
       mine: principal ? this.mine(row, principal) : false,
     };
   }
-  private displayDevice(device: Row, management = false): Row {
+  private displayDevice(device: Row): Row {
     const merchant = currentMerchant();
-    return { ...DeviceService.display(device, management), ...(device.merchant_id === undefined ? {} : { merchantId: Number(device.merchant_id), merchantName: device.merchant_name ?? (Number(device.merchant_id) === merchant?.id ? merchant.name : undefined) }) };
+    return { ...DeviceService.display(device), ...(device.merchant_id === undefined ? {} : { merchantId: Number(device.merchant_id), merchantName: device.merchant_name ?? (Number(device.merchant_id) === merchant?.id ? merchant.name : undefined) }) };
   }
   async context(principal: RentalPrincipal, value: unknown, kind: DeviceIdentifierKind = 'uuid'): Promise<Row> {
     this.assertPrincipal(principal);
@@ -211,12 +207,11 @@ export class RentalService {
     const state = slot ? slot.state : price.enabled ? 'AVAILABLE' : 'DISABLED';
     const visible = current && (relation === 'mine' || canManage) ? this.view(current, principal) : null;
     const canDelete = canManage && !slot && !await hasUnsettledDeviceOrders(this.services.db, Number(device.id));
-    return { ...owner, device: this.displayDevice({ ...device, venue_name: venue.name }, canManage), venue: publicVenue(venue), state, relation, pricing: price, rental: visible, paymentReady: this.paymentReady(), actions: {
+    return { ...owner, device: this.displayDevice({ ...device, venue_name: venue.name }), venue: publicVenue(venue), state, relation, pricing: price, rental: visible, paymentReady: this.paymentReady(), actions: {
       canRent: !slot && price.enabled && price.totalCents > 0 && this.paymentReady(),
       canContinuePayment: current?.status === 'PENDING_PAYMENT' && relation === 'mine' && Number(current.expires_ms) > this.now(),
       canCancelPayment: current?.status === 'PENDING_PAYMENT' && relation === 'mine',
       ...this.refundActions(current, canManage), canConfigure: canManage, canCreate: false, canDelete,
-      canEditDeviceRemark: canManage && canEditDeviceRemark(principal.user) && canEditDeviceRemark(currentManager),
     }, serverTime: iso(this.now()) };
   }
   async get(principal: RentalPrincipal, orderId: unknown): Promise<Row> {
@@ -561,15 +556,12 @@ export class RentalService {
     requireManager(principal.user);
     requireMerchantManagementScope(principal.user);
     const merchant = currentMerchant(), deviceId = id(value);
-    const changesRemark = Object.hasOwn(input, 'remarkName');
-    if (changesRemark) requireDeviceRemarkEditor(principal.user);
     try {
       return await this.services.db.transaction(async db => {
         const device = await db.one('SELECT * FROM ar_device WHERE id=? AND deleted_ms IS NULL' + (merchant ? ' AND merchant_id=?' : '') + ' FOR UPDATE',
           [deviceId, ...(merchant ? [merchant.id] : [])]);
         if (!device) throw new ApiError(404, '设备不存在');
-        const actor = await this.requireCurrentManager(principal, db, true);
-        if (changesRemark) requireDeviceRemarkEditor(actor);
+        await this.requireCurrentManager(principal, db, true);
         const metadata = updatedDeviceMetadata(device, input);
         const identifiersChanged = (device.uuid ?? null) !== metadata.uuid || (device.sn ?? null) !== metadata.sn;
         if (identifiersChanged) {
@@ -578,12 +570,12 @@ export class RentalService {
           if (slot || await hasUnsettledDeviceOrders(db, deviceId)) throw new ApiError(409, '设备仍有租赁、待支付或未完成退款，暂不能修改 UUID 或 SN');
           await updateDeviceIdentifierClaims(db, device, metadata);
         }
-        await db.execute('UPDATE ar_device SET uuid=?,sn=?,name=?,device_type=?,remark_name=? WHERE id=?',
-          [metadata.uuid, metadata.sn, metadata.name, metadata.type, metadata.remarkName, deviceId]);
+        await db.execute('UPDATE ar_device SET uuid=?,sn=?,name=?,device_type=? WHERE id=?',
+          [metadata.uuid, metadata.sn, metadata.name, metadata.type, deviceId]);
         const updated = await db.one('SELECT * FROM ar_device WHERE id=?', [deviceId]);
         if (!updated) throw new ApiError(404, '设备不存在');
         const requiresNewQr = identifiersChanged || device.device_type !== updated.device_type;
-        return { device: this.displayDevice(updated, true), requiresNewQr };
+        return { device: this.displayDevice(updated), requiresNewQr };
       });
     } catch (error: any) {
       if (error?.code === 'ER_DUP_ENTRY') throw new ApiError(409, 'UUID 或 SN 已被登记');
@@ -611,21 +603,6 @@ export class RentalService {
   }
   async configure(principal: RentalPrincipal, deviceId: unknown, input: Row): Promise<Row> {
     return this.withDeviceMerchant(principal, deviceId, true, () => this.configureInMerchant(principal, deviceId, input));
-  }
-  async updateDeviceRemark(principal: RentalPrincipal, deviceId: unknown, input: Row): Promise<Row> {
-    this.assertPrincipal(principal);
-    requireDeviceRemarkEditor(principal.user);
-    requireMerchantManagementScope(principal.user);
-    const merchant = currentMerchant();
-    const remarkName = deviceRemarkName(input.remarkName);
-    return this.services.db.transaction(async db => {
-      const device = await db.one('SELECT * FROM ar_device WHERE id=? AND deleted_ms IS NULL' + (merchant ? ' AND merchant_id=?' : '') + ' FOR UPDATE',
-        [id(deviceId), ...(merchant ? [merchant.id] : [])]);
-      if (!device) throw new ApiError(404, '设备不存在');
-      requireDeviceRemarkEditor(await this.requireCurrentManager(principal, db, true));
-      await db.execute('UPDATE ar_device SET remark_name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?', [remarkName, device.id]);
-      return { device: this.displayDevice({ ...device, remark_name: remarkName }, true) };
-    });
   }
   private async configureInMerchant(principal: RentalPrincipal, deviceId: unknown, input: Row): Promise<Row> {
     this.assertPrincipal(principal); requireManager(principal.user);
@@ -694,7 +671,7 @@ export class RentalService {
     const search = typeof query.search === 'string' ? query.search.trim().slice(0, 100) : '';
     const result = await readDevicePage(this.services.db, { merchantId: allMerchants ? undefined : merchant?.id, venueId,
       allMerchants: allMerchants && !!merchant, search, page, pageSize });
-    return { items: result.items.map(item => ({ device: this.displayDevice(item.device, true), venue: publicVenue(item.venue), pricing: item.pricing, state: item.state, actions: { canDelete: item.canDelete } })),
+    return { items: result.items.map(item => ({ device: this.displayDevice(item.device), venue: publicVenue(item.venue), pricing: item.pricing, state: item.state, actions: { canDelete: item.canDelete } })),
       page, pageSize, total: result.total, scope: allMerchants ? 'all' : 'merchant', ...(allMerchants ? {} : { merchantId: merchant?.id ?? null }) };
   }
   async deviceQrcode(principal: RentalPrincipal, deviceId: unknown, identifier?: DeviceIdentifierKind): Promise<Row> {
@@ -706,7 +683,7 @@ export class RentalService {
     if (!device) throw new ApiError(404, '设备不存在');
     const kind = identifier ?? deviceQrKind(device);
     if (device[kind] == null) throw new ApiError(422, '该设备未登记所选标识');
-    return { device: this.displayDevice(device, true), ...deviceQr(device[kind], device.device_type, merchant?.origin, kind) };
+    return { device: this.displayDevice(device), ...deviceQr(device[kind], device.device_type, merchant?.origin, kind) };
   }
   async paymentNotification(ctx: Context): Promise<Row> {
     const { notice, client, configId } = await this.notification(ctx);

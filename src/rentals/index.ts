@@ -33,7 +33,6 @@ export function registerRentals(router: ApiRouter, services: Services, options: 
   route('PATCH', '/v2/rental/devices/:id', async ctx => service.updateDevice(await identity(ctx), ctx.params.id, ctx.body));
   route('DELETE', '/v2/rental/devices/:id', async ctx => service.deleteDevice(await identity(ctx), ctx.params.id));
   route('PATCH', '/v2/rental/devices/:id/config', async ctx => service.configure(await identity(ctx), ctx.params.id, ctx.body));
-  route('PATCH', '/v2/rental/devices/:id/remark', async ctx => service.updateDeviceRemark(await identity(ctx), ctx.params.id, ctx.body));
   route('GET', '/v2/rentals', async ctx => service.list(await identity(ctx), ctx.query));
   route('POST', '/v2/rentals', async ctx => {
     const result = await service.create(await identity(ctx), ctx.body);
