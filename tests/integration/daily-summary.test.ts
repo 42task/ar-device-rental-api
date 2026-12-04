@@ -40,7 +40,7 @@ async function withDatabase(run: (db: Database) => Promise<void>) {
 }
 
 describe.skipIf(process.env.RUN_INTEGRATION !== '1')('daily rental and cash movement summary', () => {
-  it('uses Beijing day boundaries and original merchant scope for each financial event', async () => withDatabase(async db => {
+  it('uses Beijing day boundaries and original merchant, venue and device snapshots', async () => withDatabase(async db => {
     const client = new WeChatClient({ appId, appSecret: 'synthetic-summary-secret', mchId: '1000000001', payEnabled: false,
       allowEnvironmentFallback: false, fetch: async () => { throw Error('The daily summary test must use synthetic local records.'); } });
     client.codeSession = async code => ({ openid: 'synthetic-summary-' + code });
@@ -75,30 +75,44 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('daily rental and cash move
     const childManager = await login('child-manager', 'manager', childMerchant);
     const renter = await login('renter');
     const venue = await seedVenue(db);
+    const otherVenue = await seedVenue(db);
     const childVenue = await seedVenue(db, childMerchant);
-    const device = await db.insert('ar_device', { uuid: 'synthetic-summary-device', name: 'Synthetic device', merchant_id: 1, venue_id: venue.id });
+    const initialVenueName = 'Original venue snapshot';
+    const otherVenueName = 'Second venue snapshot';
+    const childVenueName = 'Child venue snapshot';
+    const initialDeviceName = 'Original device snapshot';
+    const otherDeviceName = 'Device at second venue';
+    const childDeviceName = 'Device at child venue';
+    const device = await db.insert('ar_device', { uuid: 'ce97187a-31cc-4bb3-9502-dd0554fcb17e', sn: 'SUMMARY-DEVICE',
+      name: initialDeviceName, merchant_id: 1, venue_id: venue.id });
 
     const order = (rent: number, deposit: number, paidMs: number | null, overrides: Row = {}) => {
       const reference = randomBytes(16).toString('hex');
       const createdMs = (paidMs ?? start) - 5_000;
-      return db.insert('ar_rental_order', { device_id: device.id, device_uuid: device.uuid, device_name: device.name, user_id: renter.id,
+      return db.insert('ar_rental_order', { device_id: device.id, device_uuid: device.uuid, device_sn: device.sn, device_name: device.name, user_id: renter.id,
         appid: appId, mch_id: '1000000001', payer_openid: 'synthetic-summary-renter', use_fee_cents: rent, deposit_cents: deposit,
         total_cents: rent + deposit, price_version: 1, status: 'ENDED', payment_status: paidMs === null ? 'NOTPAY' : 'SUCCESS',
         transaction_id: paidMs === null ? null : reference, out_trade_no: reference, idempotency_key: reference,
         paid_ms: paidMs, started_ms: paidMs, created_ms: createdMs, updated_ms: start, expires_ms: createdMs + 60_000,
-        merchant_id: 1, venue_id: venue.id, ...overrides });
+        merchant_id: 1, venue_id: venue.id, venue_name: initialVenueName, ...overrides });
     };
 
-    await order(1_000, 3_000, start - 1, { started_ms: start, refund_mode: 'deposit', refund_status: 'SUCCESS', refund_amount_cents: 3_000, settled_ms: start });
-    await order(200, 800, start, { started_ms: end - 1, refund_mode: 'full', refund_status: 'SUCCESS', refund_amount_cents: 1_000, settled_ms: end });
-    await order(100, 500, start + 100, { status: 'COMPENSATING', started_ms: null, refund_mode: 'full', refund_status: 'PROCESSING', refund_amount_cents: 600 });
+    await order(1_000, 3_000, start - 1, { venue_name: 'Previous venue name', device_name: 'Previous device name',
+      started_ms: start, refund_mode: 'deposit', refund_status: 'SUCCESS', refund_amount_cents: 3_000, settled_ms: start });
+    await db.update('ar_device', device.id, { venue_id: otherVenue.id, name: otherDeviceName });
+    await order(200, 800, start, { venue_id: otherVenue.id, venue_name: otherVenueName, device_name: otherDeviceName,
+      started_ms: end - 1, refund_mode: 'full', refund_status: 'SUCCESS', refund_amount_cents: 1_000, settled_ms: end });
+    await order(100, 500, start + 100, { venue_id: null, venue_name: null, status: 'COMPENSATING',
+      started_ms: null, refund_mode: 'full', refund_status: 'PROCESSING', refund_amount_cents: 600 });
     await order(700, 300, end, { status: 'ACTIVE' });
     await order(499, 501, null, { status: 'PENDING_PAYMENT' });
     await order(50, 100, start - 1_000, { refund_mode: 'deposit', refund_status: 'ABNORMAL', refund_amount_cents: 100, ended_ms: start + 200 });
     await order(400, 500, start - 1_000, { status: 'COMPENSATING', started_ms: null, refund_mode: 'full', refund_status: 'SUCCESS', refund_amount_cents: 900, settled_ms: start + 1_000 });
-    await db.update('ar_device', device.id, { merchant_id: childMerchant, venue_id: childVenue.id });
-    await order(111, 222, start + 100, { merchant_id: childMerchant, venue_id: childVenue.id, mch_id: '2000000001',
+    await db.update('ar_device', device.id, { merchant_id: childMerchant, venue_id: childVenue.id, name: childDeviceName });
+    await order(111, 222, start + 100, { merchant_id: childMerchant, venue_id: childVenue.id, venue_name: childVenueName, device_name: childDeviceName, mch_id: '2000000001',
       refund_mode: 'deposit', refund_status: 'SUCCESS', refund_amount_cents: 222, settled_ms: start + 200 });
+    await db.update('ar_venue', venue.id, { name: 'Renamed current venue' });
+    await db.update('ar_device', device.id, { name: 'Renamed current device', deleted_ms: end + 10_000 });
 
     const daily = (date?: string, bearer?: string, merchantId?: number) => http('get', '/admin/daily-summary', bearer, merchantId)
       .query(date === undefined ? {} : { date });
@@ -108,22 +122,65 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('daily rental and cash move
       expect(response.headers['cache-control']).toBe('no-store');
       return response.body;
     };
+    const details = (query: Row, bearer?: string, merchantId?: number) => http('get', '/admin/daily-summary/devices', bearer, merchantId).query(query);
+    const deviceReport = async (query: Row, bearer: string, merchantId?: number) => {
+      const response = await details(query, bearer, merchantId);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      return response.body;
+    };
     const date = '2026-01-02';
     const merchantTotals = { date, scope: 'merchant', merchantName: '默认商户', rentalCount: 2,
       receivedCents: 1_600, rentReceivedCents: 300, depositReceivedCents: 1_300, refundedCents: 3_900, netCents: -2_300 };
-    expect(await report(date, manager.bearer, 1)).toMatchObject(merchantTotals);
+    const ownReport = await report(date, manager.bearer, 1);
+    expect(ownReport).toMatchObject(merchantTotals);
     expect(await report(date, adminer.bearer, 1)).toMatchObject(merchantTotals);
     expect(await report(date, root.bearer, 1)).toMatchObject(merchantTotals);
     expect(await report(date, childManager.bearer, childMerchant)).toMatchObject({ date, scope: 'merchant', merchantName: 'Synthetic child', rentalCount: 1,
       receivedCents: 333, rentReceivedCents: 111, depositReceivedCents: 222, refundedCents: 222, netCents: 111 });
-    expect(await report(date, root.bearer)).toMatchObject({ date, scope: 'all', rentalCount: 3,
+    const platformReport = await report(date, root.bearer);
+    expect(platformReport).toMatchObject({ date, scope: 'all', rentalCount: 3,
       receivedCents: 1_933, rentReceivedCents: 411, depositReceivedCents: 1_522, refundedCents: 4_122, netCents: -2_189 });
     expect(await report('2026-01-01', manager.bearer, 1)).toMatchObject({ date: '2026-01-01', rentalCount: 1,
       receivedCents: 5_050, rentReceivedCents: 1_450, depositReceivedCents: 3_600, refundedCents: 0, netCents: 5_050 });
     expect(await report('2026-01-03', manager.bearer, 1)).toMatchObject({ date: '2026-01-03', rentalCount: 1,
       receivedCents: 1_000, rentReceivedCents: 700, depositReceivedCents: 300, refundedCents: 1_000, netCents: 0 });
     expect(await report('2026-01-04', manager.bearer, 1)).toMatchObject({ date: '2026-01-04', rentalCount: 0,
-      receivedCents: 0, rentReceivedCents: 0, depositReceivedCents: 0, refundedCents: 0, netCents: 0 });
+      receivedCents: 0, rentReceivedCents: 0, depositReceivedCents: 0, refundedCents: 0, netCents: 0, venues: [] });
+
+    const firstTotals = { rentalCount: 1, receivedCents: 0, rentReceivedCents: 0, depositReceivedCents: 0, refundedCents: 3_900, netCents: -3_900 };
+    const secondTotals = { rentalCount: 1, receivedCents: 1_000, rentReceivedCents: 200, depositReceivedCents: 800, refundedCents: 0, netCents: 1_000 };
+    const unassignedTotals = { rentalCount: 0, receivedCents: 600, rentReceivedCents: 100, depositReceivedCents: 500, refundedCents: 0, netCents: 600 };
+    const childTotals = { rentalCount: 1, receivedCents: 333, rentReceivedCents: 111, depositReceivedCents: 222, refundedCents: 222, netCents: 111 };
+    const expectedVenues = [
+      { merchantId: 1, merchantName: '默认商户', venueId: venue.id, venueName: initialVenueName, ...firstTotals },
+      { merchantId: 1, merchantName: '默认商户', venueId: otherVenue.id, venueName: otherVenueName, ...secondTotals },
+      { merchantId: 1, merchantName: '默认商户', venueId: null, venueName: '未记录场地', ...unassignedTotals },
+      { merchantId: childMerchant, merchantName: 'Synthetic child', venueId: childVenue.id, venueName: childVenueName, ...childTotals },
+    ];
+    expect(ownReport.venues).toHaveLength(3);
+    expect(ownReport.venues).toEqual(expect.arrayContaining(expectedVenues.slice(0, 3).map(item => expect.objectContaining(item))));
+    expect(platformReport.venues).toHaveLength(4);
+    expect(platformReport.venues).toEqual(expect.arrayContaining(expectedVenues.map(item => expect.objectContaining(item))));
+    for (const field of Object.keys(firstTotals)) {
+      expect(platformReport.venues.reduce((sum: number, item: Row) => sum + item[field], 0)).toBe(platformReport[field]);
+    }
+
+    const query = { date, merchantId: 1, venueId: venue.id };
+    const firstDevices = await deviceReport(query, manager.bearer, 1);
+    expect(firstDevices).toMatchObject({ ...query, page: 1, hasMore: false,
+      items: [{ deviceId: device.id, deviceName: initialDeviceName, ...firstTotals }] });
+    expect(await deviceReport({ ...query, venueId: otherVenue.id }, adminer.bearer, 1)).toMatchObject({
+      venueId: otherVenue.id, hasMore: false, items: [{ deviceId: device.id, deviceName: otherDeviceName, ...secondTotals }] });
+    expect(await deviceReport({ ...query, venueId: 'unassigned' }, manager.bearer, 1)).toMatchObject({
+      venueId: null, page: 1, hasMore: false, items: [{ deviceId: device.id, deviceName: initialDeviceName, ...unassignedTotals }] });
+    const childQuery = { date, merchantId: childMerchant, venueId: childVenue.id };
+    expect(await deviceReport(childQuery, root.bearer)).toMatchObject({ ...childQuery, page: 1, hasMore: false,
+      items: [{ deviceId: device.id, deviceName: childDeviceName, ...childTotals }] });
+    expect(await deviceReport({ ...query, date: '2026-01-03', venueId: otherVenue.id }, manager.bearer, 1)).toMatchObject({
+      date: '2026-01-03', items: [{ deviceId: device.id, deviceName: otherDeviceName, rentalCount: 0,
+        receivedCents: 0, refundedCents: 1_000, netCents: -1_000 }] });
+    expect(await deviceReport({ ...query, date: '2026-01-04' }, manager.bearer, 1)).toMatchObject({ items: [], hasMore: false });
 
     const beijingDate = () => new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
     const before = beijingDate();
@@ -136,5 +193,30 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('daily rental and cash move
     expect((await daily(date, manager.bearer, childMerchant)).status).toBe(403);
     expect((await daily(date, adminer.bearer, childMerchant)).status).toBe(403);
     expect((await daily(date, childManager.bearer, 1)).status).toBe(403);
+    expect((await details(query)).status).toBe(401);
+    expect((await details(query, renter.bearer)).status).toBe(403);
+    expect((await details(childQuery, manager.bearer, 1)).status).toBe(403);
+    expect((await details(childQuery, root.bearer, 1)).status).toBe(403);
+    expect((await details({ ...query, venueId: 'garbage' }, manager.bearer, 1)).status).toBe(422);
+    expect(await deviceReport({ ...query, venueId: childVenue.id }, manager.bearer, 1)).toMatchObject({ items: [], hasMore: false });
+
+    const pageDate = '2026-01-05';
+    const expectedDeviceIds = new Set<number>();
+    for (let index = 1; index <= 21; index++) {
+      const uuid = 'ce97187a-31cc-4bb3-9502-' + index.toString(16).padStart(12, '0');
+      const name = `Pagination device ${index}`;
+      const listedDevice = await db.insert('ar_device', { uuid, sn: `SUMMARY-PAGE-${index}`, name, merchant_id: 1, venue_id: venue.id });
+      expectedDeviceIds.add(listedDevice.id);
+      await order(200, 300, start + 3 * 86_400_000, { device_id: listedDevice.id, device_uuid: uuid,
+        device_sn: listedDevice.sn, device_name: name });
+    }
+    const pageOne = await deviceReport({ ...query, date: pageDate }, manager.bearer, 1);
+    const pageTwo = await deviceReport({ ...query, date: pageDate, page: 2 }, manager.bearer, 1);
+    expect(pageOne).toMatchObject({ date: pageDate, page: 1, hasMore: true });
+    expect(pageTwo).toMatchObject({ date: pageDate, page: 2, hasMore: false });
+    expect(pageOne.items).toHaveLength(20);
+    expect(pageTwo.items).toHaveLength(1);
+    const listedDeviceIds = new Set([...pageOne.items, ...pageTwo.items].map(item => item.deviceId));
+    expect(listedDeviceIds).toEqual(expectedDeviceIds);
   }), 30_000);
 });
