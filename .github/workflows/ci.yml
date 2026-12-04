@@ -2,7 +2,7 @@ name: Test and publish API image
 
 on:
   push:
-    branches: [main, develop, publish]
+    branches: [main, develop, publish, codex/daily-summary-schema22]
   pull_request:
     branches: [main, develop, publish]
   workflow_dispatch:
@@ -52,7 +52,7 @@ jobs:
 
   image:
     needs: verify
-    if: github.repository == '42task/ar-device-rental-api' && github.event_name != 'pull_request' && contains(fromJSON('["refs/heads/main","refs/heads/develop","refs/heads/publish"]'), github.ref)
+    if: github.repository == '42task/ar-device-rental-api' && github.event_name != 'pull_request' && contains(fromJSON('["refs/heads/main","refs/heads/develop","refs/heads/publish","refs/heads/codex/daily-summary-schema22"]'), github.ref)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -74,12 +74,13 @@ jobs:
         shell: bash
         run: |
           case "$GITHUB_REF_NAME" in
-            main|develop|publish) ;;
-            *) echo "::error::Image publication is limited to main, develop and publish."; exit 1 ;;
+            main|develop|publish) image_tag="$GITHUB_REF_NAME" ;;
+            codex/daily-summary-schema22) image_tag=daily-summary-schema22 ;;
+            *) echo "::error::This branch is not configured for image publication."; exit 1 ;;
           esac
           {
             echo 'tags<<IMAGE_TAGS'
-            printf '%s:%s\n' "$IMAGE_REPOSITORY" "$GITHUB_REF_NAME"
+            printf '%s:%s\n' "$IMAGE_REPOSITORY" "$image_tag"
             if [[ "$GITHUB_REF_NAME" == publish ]]; then
               printf '%s:latest\n' "$IMAGE_REPOSITORY"
             fi

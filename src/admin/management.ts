@@ -9,6 +9,23 @@ import { currentMerchant } from '../merchants/context';
 import { requireMerchantManagementScope } from '../auth/identity';
 
 const statuses = new Set(['PENDING_PAYMENT', 'ACTIVE', 'ENDED', 'CANCELLED', 'COMPENSATING']);
+const beijingOffsetMs = 8 * 60 * 60 * 1000;
+const dayMs = 24 * 60 * 60 * 1000;
+
+function beijingDate(ms: number): string {
+  return new Date(ms + beijingOffsetMs).toISOString().slice(0, 10);
+}
+
+function reportDay(value: unknown) {
+  const today = beijingDate(Date.now());
+  const date = value === undefined ? today : value;
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000') || date > today) {
+    throw new ApiError(422, '请选择有效的查询日期（今天或更早）');
+  }
+  const start = Date.parse(`${date}T00:00:00+08:00`);
+  if (!Number.isFinite(start) || beijingDate(start) !== date) throw new ApiError(422, '请选择有效的查询日期');
+  return { date, start, end: start + dayMs };
+}
 
 /** Read-only management queries; financial transitions stay in RentalService. */
 export function registerManagement(router: ApiRouter, db: Database, auth: RentalAuth, rentals: RentalService): void {
@@ -18,6 +35,36 @@ export function registerManagement(router: ApiRouter, db: Database, auth: Rental
     requireMerchantManagementScope(identity.user);
     return identity;
   };
+  router.add('GET', '/v2/rental/admin/daily-summary', async ctx => {
+    const { user } = await principal(ctx);
+    const all = user.role === 'root' && ctx.req.headers['x-merchant-id'] === undefined;
+    const merchant = all ? undefined : currentMerchant();
+    if (!all && !merchant) throw new ApiError(503, '缺少商户管理范围');
+    const { date, start, end } = reportDay(ctx.query.date);
+
+    // Order snapshots retain ownership and amounts when a device is moved.
+    // A late payment affects receipts, but it has no start time if the rental never began.
+    const totals = await db.one(`SELECT COALESCE(SUM(started_today),0) AS rentalCount,
+      COALESCE(SUM(CASE WHEN paid_today THEN total_cents ELSE 0 END),0) AS receivedCents,
+      COALESCE(SUM(CASE WHEN paid_today THEN use_fee_cents ELSE 0 END),0) AS rentReceivedCents,
+      COALESCE(SUM(CASE WHEN paid_today THEN deposit_cents ELSE 0 END),0) AS depositReceivedCents,
+      COALESCE(SUM(CASE WHEN refunded_today THEN refund_amount_cents ELSE 0 END),0) AS refundedCents
+      FROM (
+        SELECT total_cents,use_fee_cents,deposit_cents,refund_amount_cents,
+          started_ms>=? AND started_ms<? AS started_today,
+          payment_status='SUCCESS' AND paid_ms>=? AND paid_ms<? AS paid_today,
+          refund_status='SUCCESS' AND settled_ms>=? AND settled_ms<? AS refunded_today
+        FROM ar_rental_order${merchant ? ' WHERE merchant_id=? AND appid=?' : ''}
+      ) AS daily_orders`, [start, end, start, end, start, end, ...(merchant ? [merchant.id, merchant.appId] : [])]);
+    const receivedCents = Number(totals?.receivedCents ?? 0);
+    const refundedCents = Number(totals?.refundedCents ?? 0);
+    return {
+      date, scope: all ? 'all' : 'merchant', ...(merchant ? { merchantName: merchant.name } : {}),
+      rentalCount: Number(totals?.rentalCount ?? 0), receivedCents,
+      rentReceivedCents: Number(totals?.rentReceivedCents ?? 0), depositReceivedCents: Number(totals?.depositReceivedCents ?? 0),
+      refundedCents, netCents: receivedCents - refundedCents,
+    };
+  });
   router.add('GET', '/v2/rental/admin/overview', async ctx => {
     const identity = await principal(ctx);
     const merchant = currentMerchant();

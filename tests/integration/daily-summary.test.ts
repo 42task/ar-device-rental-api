@@ -1,0 +1,140 @@
+import { randomBytes } from 'node:crypto';
+import mysql from 'mysql2/promise';
+import { describe, expect, it } from 'vitest';
+import request from '../http-client';
+import { createApplication } from '../../src/application';
+import { RentalAuth } from '../../src/auth';
+import type { Row } from '../../src/core/contracts';
+import { Database } from '../../src/core/database';
+import { migrate } from '../../src/core/migrations';
+import { MerchantRegistry } from '../../src/merchants/registry';
+import { MerchantSecrets } from '../../src/merchants/secrets';
+import { WeChatClient } from '../../src/payments/wechat';
+import { seedVenue } from './venue-fixtures';
+
+const appId = 'wx03dbf50c15cac06f';
+const base = '/api/v2/rental';
+const start = Date.UTC(2026, 0, 1, 16);
+const end = start + 86_400_000;
+
+async function withDatabase(run: (db: Database) => Promise<void>) {
+  if (!['127.0.0.1', 'localhost'].includes(process.env.MYSQL_HOST || '') || process.env.MYSQL_DATABASE !== 'ar_rental_test') {
+    throw Error('Use the dedicated loopback AR rental test MySQL instance.');
+  }
+  const settings = { host: process.env.MYSQL_HOST, port: Number(process.env.MYSQL_PORT || 3306), user: process.env.MYSQL_USER, password: process.env.MYSQL_PASSWORD };
+  const control = await mysql.createConnection(settings);
+  const name = 'ar_daily_summary_' + randomBytes(10).toString('hex');
+  let db: Database | undefined;
+  let created = false;
+  try {
+    await control.query(`CREATE DATABASE ${name} CHARACTER SET utf8mb4`);
+    created = true;
+    db = new Database(mysql.createPool({ ...settings, database: name, connectionLimit: 4 }));
+    await migrate(db);
+    await run(db);
+  } finally {
+    await db?.close();
+    if (created) await control.query(`DROP DATABASE ${name}`);
+    await control.end();
+  }
+}
+
+describe.skipIf(process.env.RUN_INTEGRATION !== '1')('daily rental and cash movement summary', () => {
+  it('uses Beijing day boundaries and original merchant scope for each financial event', async () => withDatabase(async db => {
+    const client = new WeChatClient({ appId, appSecret: 'synthetic-summary-secret', mchId: '1000000001', payEnabled: false,
+      allowEnvironmentFallback: false, fetch: async () => { throw Error('The daily summary test must use synthetic local records.'); } });
+    client.codeSession = async code => ({ openid: 'synthetic-summary-' + code });
+    const merchants = new MerchantRegistry(db, client, new MerchantSecrets('d'.repeat(64)));
+    const auth = new RentalAuth(db, client, { jwtSecret: 'synthetic-summary-signing-key-at-least-32-bytes', rootPhone: '' });
+    const { app } = createApplication({ db, client, auth, merchants });
+    const http = (method: 'get' | 'post', path: string, bearer?: string, merchantId?: number) => {
+      const operation = request(app)[method](base + path).set('Host', 'd.4mr.cn');
+      if (bearer) operation.set('Authorization', bearer);
+      if (merchantId !== undefined) operation.set('X-Merchant-Id', String(merchantId));
+      return operation;
+    };
+    const login = async (code: string, role?: 'manager' | 'adminer' | 'root', merchantId = 1) => {
+      const signIn = () => http('post', '/auth/login').send({ code });
+      const initial = await signIn();
+      expect(initial.status).toBe(200);
+      const id = Number(initial.body.data.user.id);
+      if (role === 'root') await db.execute("UPDATE ar_user SET role='root' WHERE id=?", [id]);
+      else if (role) await db.insert('ar_merchant_membership', { user_id: id, merchant_id: merchantId, role, status: 'active', authorization_version: 1, updated_ms: start });
+      const response = role ? await signIn() : initial;
+      expect(response.status).toBe(200);
+      expect(response.body.data.user.role).toBe(role ?? 'user');
+      return { id, bearer: 'Bearer ' + response.body.data.token.accessToken };
+    };
+    const root = await login('root', 'root');
+    const created = await http('post', '/admin/merchants', root.bearer).send({ code: 'summary-child', name: 'Synthetic child',
+      miniappOwnerId: 1, status: 'active', mchId: '2000000001', payEnabled: false });
+    expect(created.status).toBe(200);
+    const childMerchant = Number(created.body.merchant.id);
+    const manager = await login('manager', 'manager');
+    const adminer = await login('adminer', 'adminer');
+    const childManager = await login('child-manager', 'manager', childMerchant);
+    const renter = await login('renter');
+    const venue = await seedVenue(db);
+    const childVenue = await seedVenue(db, childMerchant);
+    const device = await db.insert('ar_device', { uuid: 'synthetic-summary-device', name: 'Synthetic device', merchant_id: 1, venue_id: venue.id });
+
+    const order = (rent: number, deposit: number, paidMs: number | null, overrides: Row = {}) => {
+      const reference = randomBytes(16).toString('hex');
+      const createdMs = (paidMs ?? start) - 5_000;
+      return db.insert('ar_rental_order', { device_id: device.id, device_uuid: device.uuid, device_name: device.name, user_id: renter.id,
+        appid: appId, mch_id: '1000000001', payer_openid: 'synthetic-summary-renter', use_fee_cents: rent, deposit_cents: deposit,
+        total_cents: rent + deposit, price_version: 1, status: 'ENDED', payment_status: paidMs === null ? 'NOTPAY' : 'SUCCESS',
+        transaction_id: paidMs === null ? null : reference, out_trade_no: reference, idempotency_key: reference,
+        paid_ms: paidMs, started_ms: paidMs, created_ms: createdMs, updated_ms: start, expires_ms: createdMs + 60_000,
+        merchant_id: 1, venue_id: venue.id, ...overrides });
+    };
+
+    await order(1_000, 3_000, start - 1, { started_ms: start, refund_mode: 'deposit', refund_status: 'SUCCESS', refund_amount_cents: 3_000, settled_ms: start });
+    await order(200, 800, start, { started_ms: end - 1, refund_mode: 'full', refund_status: 'SUCCESS', refund_amount_cents: 1_000, settled_ms: end });
+    await order(100, 500, start + 100, { status: 'COMPENSATING', started_ms: null, refund_mode: 'full', refund_status: 'PROCESSING', refund_amount_cents: 600 });
+    await order(700, 300, end, { status: 'ACTIVE' });
+    await order(499, 501, null, { status: 'PENDING_PAYMENT' });
+    await order(50, 100, start - 1_000, { refund_mode: 'deposit', refund_status: 'ABNORMAL', refund_amount_cents: 100, ended_ms: start + 200 });
+    await order(400, 500, start - 1_000, { status: 'COMPENSATING', started_ms: null, refund_mode: 'full', refund_status: 'SUCCESS', refund_amount_cents: 900, settled_ms: start + 1_000 });
+    await db.update('ar_device', device.id, { merchant_id: childMerchant, venue_id: childVenue.id });
+    await order(111, 222, start + 100, { merchant_id: childMerchant, venue_id: childVenue.id, mch_id: '2000000001',
+      refund_mode: 'deposit', refund_status: 'SUCCESS', refund_amount_cents: 222, settled_ms: start + 200 });
+
+    const daily = (date?: string, bearer?: string, merchantId?: number) => http('get', '/admin/daily-summary', bearer, merchantId)
+      .query(date === undefined ? {} : { date });
+    const report = async (date: string | undefined, bearer: string, merchantId?: number) => {
+      const response = await daily(date, bearer, merchantId);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      return response.body;
+    };
+    const date = '2026-01-02';
+    const merchantTotals = { date, scope: 'merchant', merchantName: '默认商户', rentalCount: 2,
+      receivedCents: 1_600, rentReceivedCents: 300, depositReceivedCents: 1_300, refundedCents: 3_900, netCents: -2_300 };
+    expect(await report(date, manager.bearer, 1)).toMatchObject(merchantTotals);
+    expect(await report(date, adminer.bearer, 1)).toMatchObject(merchantTotals);
+    expect(await report(date, root.bearer, 1)).toMatchObject(merchantTotals);
+    expect(await report(date, childManager.bearer, childMerchant)).toMatchObject({ date, scope: 'merchant', merchantName: 'Synthetic child', rentalCount: 1,
+      receivedCents: 333, rentReceivedCents: 111, depositReceivedCents: 222, refundedCents: 222, netCents: 111 });
+    expect(await report(date, root.bearer)).toMatchObject({ date, scope: 'all', rentalCount: 3,
+      receivedCents: 1_933, rentReceivedCents: 411, depositReceivedCents: 1_522, refundedCents: 4_122, netCents: -2_189 });
+    expect(await report('2026-01-01', manager.bearer, 1)).toMatchObject({ date: '2026-01-01', rentalCount: 1,
+      receivedCents: 5_050, rentReceivedCents: 1_450, depositReceivedCents: 3_600, refundedCents: 0, netCents: 5_050 });
+    expect(await report('2026-01-03', manager.bearer, 1)).toMatchObject({ date: '2026-01-03', rentalCount: 1,
+      receivedCents: 1_000, rentReceivedCents: 700, depositReceivedCents: 300, refundedCents: 1_000, netCents: 0 });
+    expect(await report('2026-01-04', manager.bearer, 1)).toMatchObject({ date: '2026-01-04', rentalCount: 0,
+      receivedCents: 0, rentReceivedCents: 0, depositReceivedCents: 0, refundedCents: 0, netCents: 0 });
+
+    const beijingDate = () => new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
+    const before = beijingDate();
+    const today = await report(undefined, root.bearer);
+    expect([before, beijingDate()]).toContain(today.date);
+    expect((await daily('2026-02-30', root.bearer)).status).toBe(422);
+    expect((await daily('2026-1-02', root.bearer)).status).toBe(422);
+    expect((await daily(date)).status).toBe(401);
+    expect((await daily(date, renter.bearer)).status).toBe(403);
+    expect((await daily(date, manager.bearer, childMerchant)).status).toBe(403);
+    expect((await daily(date, adminer.bearer, childMerchant)).status).toBe(403);
+    expect((await daily(date, childManager.bearer, 1)).status).toBe(403);
+  }), 30_000);
+});
