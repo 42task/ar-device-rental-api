@@ -49,7 +49,6 @@ const canUseAdmin = role => ['manager', 'adminer', 'root'].includes(role);
 const canManageUsers = role => ['adminer', 'root'].includes(role);
 const canManageVenues = role => ['adminer', 'root'].includes(role);
 const canManageBranding = role => ['adminer', 'root'].includes(role);
-const canEditDeviceRemark = role => ['adminer', 'root'].includes(role);
 const canViewRenters = role => ['adminer', 'root'].includes(role);
 const brandingThemes = { aero: ['晴空蓝', '清爽明亮，轻盈科技感'], forest: ['森林绿', '自然安静，适合户外场景'], sunset: ['落日橙', '温暖活力，适合文旅体验'], ink: ['曜石黑', '深色界面，简洁沉稳'] };
 function isRentalRecordsPage(page) { return page === 'rental-events' || page === 'renters'; }
@@ -61,6 +60,10 @@ function canOpenPage(page) {
   if (page === 'branding') return canManageBranding(state.user?.role);
   return true;
 }
+function pageFromUrl() {
+  const page = location.hash.slice(1);
+  return canOpenPage(page) ? page : 'overview';
+}
 function isPhoneLookup(page) { return page === 'users' && state.user?.role === 'adminer' && state.filters.users.scope === 'phone'; }
 function managementMerchantId() {
   const value = state.user?.role === 'root' ? state.merchantId : ['manager', 'adminer'].includes(state.user?.role) ? state.managementMerchant?.id ?? state.user.merchantId : null;
@@ -71,6 +74,21 @@ function managementMerchant() {
   if (state.user?.role !== 'root' && state.managementMerchant?.id === id) return state.managementMerchant;
   const listed = state.merchants.find(value => value.id === id);
   return listed || (state.merchant?.id === id && (!state.merchants.length || state.user?.role !== 'root') ? state.merchant : null);
+}
+function urlMerchantId() {
+  const values = new URLSearchParams(location.search).getAll('merchantId');
+  if (!values.length) return undefined;
+  const id = Number(values[0]);
+  return values.length === 1 && /^[1-9]\d*$/.test(values[0]) && Number.isSafeInteger(id) ? id : null;
+}
+function syncMerchantUrl() {
+  const id = managementMerchant()?.id;
+  const url = new URL(location.href);
+  const values = url.searchParams.getAll('merchantId');
+  if (id ? values.length === 1 && values[0] === String(id) : !values.length) return;
+  if (id) url.searchParams.set('merchantId', String(id));
+  else url.searchParams.delete('merchantId');
+  history.replaceState(history.state, '', url);
 }
 function merchantLabel(merchant) { return (merchant.name || '商户 #' + merchant.id) + '（' + (merchant.code ? merchant.code + ' / ' : '') + 'ID ' + merchant.id + '）'; }
 function managementContextScope() { return state.user ? [state.user.id, state.user.role, state.user.authVersion ?? state.user.auth_version ?? '', managementMerchantId(), state.loginGeneration, state.merchantGeneration].join(':') : ''; }
@@ -93,16 +111,21 @@ function applyManagementSession(session) {
   // Root has no staff membership; the session merchant is the entry's default scope.
   const merchant = session.user.role === 'root' ? session.merchant : Object.hasOwn(session, 'managementMerchant') ? session.managementMerchant : session.merchant;
   state.managementMerchant = session.user.role === 'root' ? null : merchant || null;
+  state.merchants = [];
   state.merchant = merchant || null; state.merchantId = merchant?.id || null; state.merchantGeneration++;
+}
+function changeManagementMerchant(merchant) {
+  state.sequence++; state.merchantGeneration++;
+  document.querySelectorAll('dialog').forEach(dialog => dialog.close());
+  state.merchant = merchant; state.merchantId = merchant?.id ?? null;
+  for (const filters of Object.values(state.filters)) filters.page = 1;
+  resetRentalRecordFilters();
+  syncMerchantUrl(); renderMerchantContext();
 }
 function selectManagementMerchant(merchant) {
   if (state.user?.role !== 'root' || !state.merchants.some(value => value.id === merchant?.id) || !Number.isSafeInteger(merchant?.id) || merchant.id < 1) return false;
-  state.sequence++; state.merchantGeneration++;
-  document.querySelectorAll('dialog').forEach(dialog => dialog.close());
-  state.merchant = merchant; state.merchantId = merchant.id;
-  for (const filters of Object.values(state.filters)) filters.page = 1;
-  resetRentalRecordFilters();
-  renderMerchantContext(); return true;
+  changeManagementMerchant(merchant);
+  return true;
 }
 function openMerchantVenues(merchant = managementMerchant()) {
   if (state.user?.role === 'root') { if (!selectManagementMerchant(merchant)) { toast('请先选择场地所属商户'); return; } }
@@ -189,16 +212,36 @@ async function boot() {
   try {
     const result = await api(AUTH + '/session');
     if (!result.user || !canUseAdmin(result.user.role)) throw new Error('当前账号没有管理权限');
-    applyManagementSession(result);
-    shell();
+    await enterManagementSession(result);
   } catch (error) {
     if (error.status === 401) return showLogin();
     if (error.status === 403) return showLogin(error.message || '请使用已授权的微信账号重新扫码');
-    const outer = el('div', 'boot');
-    const box = el('div', 'session-error');
-    append(box, el('h2', '', '暂时无法连接管理后台'), el('p', '', error.message), button('重新连接', boot));
-    append(outer, box); app.replaceChildren(outer);
+    showConnectionError(error);
   }
+}
+function showConnectionError(error) {
+  const outer = el('div', 'boot');
+  const box = el('div', 'session-error');
+  append(box, el('h2', '', '暂时无法连接管理后台'), el('p', '', error.message), button('重新连接', boot));
+  append(outer, box); app.replaceChildren(outer);
+}
+async function enterManagementSession(session) {
+  applyManagementSession(session);
+  if (state.user.role !== 'root' || urlMerchantId() === undefined) return shell();
+  const generation = state.loginGeneration;
+  app.replaceChildren(el('div', 'boot', '正在确认当前商户…'));
+  try { await refreshMerchants({ restoreFromUrl: true }); }
+  catch (error) {
+    if (generation === state.loginGeneration) {
+      state.user = null;
+      showConnectionError(error);
+    }
+    return;
+  }
+  if (generation !== state.loginGeneration) return;
+  const unavailable = urlMerchantId() !== undefined && !managementMerchant();
+  shell(true);
+  if (unavailable) toast('链接中的商户不可用，请重新选择');
 }
 function showLogin(reason = '') {
   userLookupPhone = '';
@@ -264,7 +307,8 @@ async function startChallenge(generation, ui) {
 function completeLogin(session, current) {
   if (!current()) return;
   if (!session.user || !canUseAdmin(session.user.role)) throw new Error('当前账号没有管理权限');
-  applyManagementSession(session); stopPolling(); state.loginGeneration++; shell();
+  stopPolling(); state.loginGeneration++;
+  return enterManagementSession(session);
 }
 async function recoverLogin(current) {
   let session;
@@ -274,7 +318,7 @@ async function recoverLogin(current) {
     throw new Error('暂时无法确认登录状态，请刷新页面重新连接');
   }
   if (!current()) return true;
-  completeLogin(session, current);
+  await completeLogin(session, current);
   return true;
 }
 async function pollChallenge(challenge, current, ui) {
@@ -309,7 +353,7 @@ async function pollChallenge(challenge, current, ui) {
     ui.errorBox.textContent = error.message; ui.status.textContent = '登录状态暂时不可用，请刷新重试'; ui.refresh.disabled = false;
   }
 }
-function shell() {
+function shell(merchantsReady = false) {
   state.loginGeneration++; stopPolling();
   const shellNode = el('div', 'shell');
   const sidebar = el('aside', 'sidebar');
@@ -347,11 +391,10 @@ function shell() {
   append(account, merchantContext, date, userAvatar(state.user, 'account-avatar'), accountName, button('退出', logout, 'text-button', 'logout'));
   const main = el('main', 'content'); main.id = 'main-content';
   append(top, crumb, account); append(work, top, main); append(shellNode, sidebar, work); app.replaceChildren(shellNode);
-  const requested = location.hash.slice(1);
-  state.page = canOpenPage(requested) ? requested : 'overview';
-  renderMerchantContext();
-  if (state.user.role === 'root') refreshMerchants().catch(() => { if (state.user) toast('商户列表暂时无法加载，请在商户管理中重试'); });
-  loadPage();
+  state.page = pageFromUrl();
+  syncMerchantUrl(); renderMerchantContext();
+  if (state.user.role === 'root' && !merchantsReady && state.page !== 'merchants') refreshMerchants().catch(() => { if (state.user) toast('商户列表暂时无法加载，请在商户管理中重试'); });
+  loadPage({ merchantsReady });
 }
 async function logout(event) {
   const target = event?.currentTarget; if (target) target.disabled = true;
@@ -359,11 +402,22 @@ async function logout(event) {
   catch (error) { if (state.user) toast(error.message); }
   finally { if (target) target.disabled = false; }
 }
-window.addEventListener('hashchange', () => {
-  if (!state.user) return;
-  const page = location.hash.slice(1);
-  if (canOpenPage(page)) { state.page = page; return loadPage(); }
-});
+function handleLocationChange() {
+  if (!state.user || !document.querySelector('#main-content')) return;
+  const page = pageFromUrl();
+  const id = urlMerchantId();
+  const merchantChanged = state.user.role === 'root' && id !== undefined && id !== managementMerchantId();
+  if (merchantChanged) {
+    const merchant = state.merchants.find(value => value.id === id) || null;
+    changeManagementMerchant(merchant);
+    if (!merchant) toast('链接中的商户不可用，请重新选择');
+  } else syncMerchantUrl();
+  if (state.page === page && !merchantChanged) return;
+  state.page = page;
+  return loadPage();
+}
+window.addEventListener('hashchange', handleLocationChange);
+window.addEventListener('popstate', handleLocationChange);
 function navigate(page) { if (!canOpenPage(page)) return; if (location.hash === '#' + page) { state.page = page; loadPage(); } else location.hash = page; }
 function heading(page) {
   const node = el('div', 'page-heading' + (page === 'devices' ? ' device-hero' : ''));
@@ -390,7 +444,7 @@ function renderPageBreadcrumb(page) {
   breadcrumb.replaceChildren(parent, document.createTextNode(' / ' + (managementMerchant()?.name || '请选择商户') + ' / ' + pages[page][0]));
 }
 
-async function loadPage() {
+async function loadPage({ merchantsReady = false } = {}) {
   if (!state.user) return;
   if (!canOpenPage(state.page)) state.page = 'overview';
   const page = state.page;
@@ -419,7 +473,7 @@ async function loadPage() {
   if (page !== 'merchants' && !managementMerchant()) { content.replaceChildren(el('p', 'notice', rentalRecords ? '请先选择要查询的商户。' : '请先选择所属商户；场地与设备必须在商户下管理。'), button('前往' + merchantParentTitle(), () => navigate('merchants'), 'secondary')); return; }
   try {
     if (page === 'merchants') {
-      if (state.user.role === 'root') await refreshMerchants();
+      if (state.user.role === 'root' && !merchantsReady) await refreshMerchants();
       if (sequence === state.sequence && state.user) renderMerchants(content);
     } else if (page === 'venues') {
       const result = await api('/rental/admin/venues', { headers: { 'X-Merchant-Id': String(selectedMerchantId) } });
@@ -507,9 +561,9 @@ function renderToolbar(page, result) {
   const phoneLookup = isPhoneLookup(page);
   const filters = state.filters[page];
   const search = el('input'); search.type = phoneLookup ? 'tel' : 'search'; search.maxLength = 100; search.value = phoneLookup ? userLookupPhone : filters.search;
-  const placeholders = { devices: '搜索名称、备注、UUID 或 SN', orders: '搜索订单编号、设备名称、UUID 或 SN', 'rental-events': '搜索订单编号、设备名称、UUID 或 SN', renters: '搜索昵称或账号编号', users: '搜索手机号或昵称' };
+  const placeholders = { devices: '搜索设备名称、UUID 或 SN', orders: '搜索订单编号、设备名称、UUID 或 SN', 'rental-events': '搜索订单编号、设备名称、UUID 或 SN', renters: '搜索昵称或账号编号', users: '搜索手机号或昵称' };
   search.placeholder = phoneLookup ? '输入完整手机号' : placeholders[page];
-  search.setAttribute('aria-label', page === 'devices' ? '搜索设备名称、备注、UUID 或 SN' : search.placeholder);
+  search.setAttribute('aria-label', search.placeholder);
   const searchField = el('div', 'search-field'); append(searchField, icon('search'), search);
   form.append(searchField);
   const deviceIdentifier = page === 'renters' ? el('input') : null;
@@ -647,13 +701,14 @@ function pagination(page, result) {
   append(controls, previous, next); append(row, controls); return row;
 }
 function deviceIdentifiers(device) {
-  return { uuid: typeof device.uuid === 'string' ? device.uuid : '', sn: typeof device.sn === 'string' ? device.sn : '' };
+  // The schema 22 API can expose a legacy SN alias in uuid.
+  const uuid = Object.hasOwn(device, 'registeredUuid') ? device.registeredUuid : device.uuid;
+  return { uuid: typeof uuid === 'string' ? uuid : '', sn: typeof device.sn === 'string' ? device.sn : '' };
 }
 function deviceRow(item) {
   const row = el('tr'); const pricing = item.pricing || {}; const device = item.device || {};
   const { uuid, sn } = deviceIdentifiers(device);
-  const name = device.remarkName || device.name;
-  const identity = append(el('td', 'device-identity'), el('div', 'cell-main', name || '—'));
+  const identity = append(el('td', 'device-identity'), el('div', 'cell-main', device.name || '—'));
   const status = append(el('td'), badge(item.state, deviceLabels)); if (!pricing.enabled) status.append(el('div', 'cell-sub', '租赁未开放'));
   const actions = el('td', 'row-actions'); actions.append(button('配置', () => configureDialog(item), 'table-action'));
   if (canUseAdmin(state.user?.role)) actions.append(button('编辑', () => editDeviceDialog(item), 'table-action'));
@@ -733,14 +788,14 @@ function dialog(title) {
   const body = el('div', 'dialog-body'); append(node, head, body); document.body.append(node); node.addEventListener('close', () => node.remove(), { once: true }); node.showModal();
   return { node, body, close };
 }
-function deviceQrSvg(qr, identifier, kind, remark) {
+function deviceQrSvg(qr, identifier, kind, name) {
   if (!Number.isInteger(qr?.size) || qr.size < 21 || qr.size > 177 || (qr.size - 21) % 4 !== 0
     || typeof qr.modules !== 'string' || qr.modules.length !== qr.size * qr.size || /[^01]/.test(qr.modules)) throw new Error('二维码响应无效，请重试');
   const ns = 'http://www.w3.org/2000/svg', extent = qr.size + 8;
   const scale = Math.ceil(1024 / extent), width = extent * scale;
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('class', 'device-qr-code'); svg.setAttribute('role', 'img');
-  svg.setAttribute('aria-label', '设备 ' + kind + ' ' + identifier + ' 的租赁二维码' + (remark ? '，备注：' + remark : ''));
+  svg.setAttribute('aria-label', '设备 ' + kind + ' ' + identifier + ' 的租赁二维码' + (name ? '，设备名称：' + name : ''));
   const background = document.createElementNS(ns, 'rect'); background.setAttribute('width', width); background.setAttribute('fill', '#fff');
   svg.append(background);
   const measure = el('canvas').getContext('2d');
@@ -779,9 +834,9 @@ function deviceQrSvg(qr, identifier, kind, remark) {
     }
     svg.append(block);
   }
-  if (remark) {
+  if (name) {
     height = 32;
-    addText(remark, 'device-qr-remark', 68, 'system-ui, sans-serif', 700);
+    addText(name, 'device-qr-name', 68, 'system-ui, sans-serif', 700);
   }
   const runs = [];
   for (let y = 0; y < qr.size; y++) for (let x = 0; x < qr.size;) {
@@ -811,7 +866,9 @@ async function deviceQrDialog(item) {
   const current = () => ui.node.open && !!scope && scope === managementContextScope();
   const identifiers = deviceIdentifiers(item.device);
   const defaultKind = identifiers.uuid ? 'uuid' : 'sn';
-  const kindSelect = identifiers.uuid && identifiers.sn ? field(ui.body, '二维码使用的标识', { tag: 'select' }) : null;
+  // The API exposing registeredUuid only generates the default identifier's code.
+  const canChooseKind = !Object.hasOwn(item.device, 'registeredUuid');
+  const kindSelect = canChooseKind && identifiers.uuid && identifiers.sn ? field(ui.body, '二维码使用的标识', { tag: 'select' }) : null;
   if (kindSelect) {
     for (const [kind, caption] of [['uuid', 'UUID'], ['sn', 'SN']]) {
       const option = el('option', '', caption); option.value = kind; kindSelect.append(option);
@@ -823,7 +880,7 @@ async function deviceQrDialog(item) {
   const error = message(''), label = el('section', 'device-qr-label'); label.hidden = true;
   const linkField = el('label', 'field device-qr-link'); append(linkField, el('span', '', '扫码链接'));
   const linkInput = el('input'); linkInput.readOnly = true; linkInput.setAttribute('aria-label', '设备扫码链接'); linkField.append(linkInput); linkField.hidden = true;
-  const help = el('p', 'notice device-qr-help', '标签上方显示备注（如有），下方显示扫码使用的 UUID 或 SN。打印时保留二维码四周白边，建议使用原始大小。');
+  const help = el('p', 'notice device-qr-help', '标签上方显示设备名称，下方显示扫码使用的 UUID 或 SN。打印时保留二维码四周白边，建议使用原始大小。');
   let preview = null, requestSequence = 0;
   const fileName = () => 'device-' + item.device.id + '-' + preview.kind.toLowerCase() + '-' + preview.identifier.replace(/[^\p{L}\p{N}_-]/gu, '_').slice(0, 60);
   const svgBlob = () => new Blob([new XMLSerializer().serializeToString(preview.svg)], { type: 'image/svg+xml;charset=utf-8' });
@@ -874,7 +931,7 @@ async function deviceQrDialog(item) {
     preview = null; label.hidden = linkField.hidden = true; status.hidden = false; error.textContent = ''; retry.hidden = true;
     for (const action of actions) action.disabled = true;
     try {
-      const value = await api('/rental/admin/devices/' + encodeURIComponent(item.device.id) + '/qrcode?identifier=' + selectedKind, { requestCurrent: latest });
+      const value = await api('/rental/admin/devices/' + encodeURIComponent(item.device.id) + '/qrcode?identifier=' + selectedKind + '&format=typed', { requestCurrent: latest });
       if (!latest()) return;
       if (!value.device || value.device.id !== item.device.id || typeof value.url !== 'string') throw new Error('设备二维码响应无效，请重试');
       const identifier = deviceIdentifiers(value.device)[selectedKind];
@@ -885,9 +942,9 @@ async function deviceQrDialog(item) {
       const [linkedIdentifier, duplicate] = url.searchParams.getAll(parameter);
       if (url.protocol !== 'https:' || url.pathname !== '/d' || linkedIdentifier !== identifier || duplicate !== undefined
         || url.searchParams.has(parameter === 'i' ? 's' : 'i')) throw new Error('设备扫码链接无效，请重试');
-      const remark = value.device.remarkName ?? item.device.remarkName;
+      const name = value.device.name ?? item.device.name;
       const kind = isUuid ? 'UUID' : 'SN';
-      const svg = deviceQrSvg(value.qr, identifier, kind, typeof remark === 'string' ? remark.trim() : '');
+      const svg = deviceQrSvg(value.qr, identifier, kind, typeof name === 'string' ? name.trim() : '');
       label.replaceChildren(el('p', 'device-qr-brand', 'AR设备租赁'), el('h3', 'device-qr-heading', '微信扫一扫租赁'), svg, el('p', 'device-qr-model', value.device.type || ''));
       const location = [value.device.merchantName, value.device.venueName].filter(Boolean).join(' · '); if (location) label.append(el('p', 'device-qr-location', location));
       preview = { svg, identifier, kind };
@@ -995,26 +1052,23 @@ function noVenueGuidance(ui) {
 }
 function deviceFields(form, device) {
   const { uuid, sn } = deviceIdentifiers(device || {});
-  const name = field(form, '设备名称', { value: device?.name || '', required: true, maxLength: 255, placeholder: '例如：AR眼镜 01' });
+  const name = field(form, '设备名称', { value: device?.name || '', required: true, maxLength: 255, placeholder: '例如：02 号机', help: '用于租赁页面、新订单和新生成的二维码标签。' });
   const identifiers = append(el('fieldset', 'device-identifiers'), el('legend', '', 'UUID 和 SN 至少填写一项'));
   const identifierFields = el('div', 'field-row');
   const uuidField = field(identifierFields, '设备 UUID', { value: uuid, maxLength: 255, spellcheck: false, placeholder: '输入带连字符的 UUID', help: '格式为 8-4-4-4-12 位十六进制字符。' });
   const snField = field(identifierFields, '设备 SN', { value: sn, maxLength: 255, spellcheck: false, inputMode: 'numeric', placeholder: '输入设备铭牌上的 SN', help: '16 位数字，保留前导零。' });
   form.append(append(identifiers, identifierFields));
-  const remark = !device || canEditDeviceRemark(state.user?.role)
-    ? field(form, device ? '备注名称' : '备注名称（选填）', { value: device?.remarkName || '', maxLength: 255, placeholder: '例如：一楼前台备用机', help: device ? '仅管理端可见，留空可清除备注。' : '仅管理端可见。' })
-    : null;
   const type = field(form, '设备类型', { tag: 'select', required: true, help: '请选择设备实际型号。' });
   const models = ['Rokid Studio', 'Rokid Studio2', 'Rokid Studio3'];
   if (device?.type && !models.includes(device.type)) models.unshift(device.type);
   for (const model of models) { const option = el('option', '', model); option.value = model; type.append(option); }
   type.value = device?.type || 'Rokid Studio2';
-  return { name, uuid: uuidField, sn: snField, remark, type };
+  return { name, uuid: uuidField, sn: snField, type };
 }
 function deviceFormValues(fields) {
   const name = fields.name.value.trim(), type = fields.type.value.trim();
   const uuid = fields.uuid.value.trim() || null, sn = fields.sn.value.trim() || null;
-  return { name, type, uuid, sn, ...(fields.remark ? { remarkName: fields.remark.value.trim() } : {}) };
+  return { name, type, uuid, sn };
 }
 function validDeviceUuid(value) {
   return /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
@@ -1094,7 +1148,7 @@ function deleteDeviceDialog(item) {
   const current = () => ui.node.open && state.page === 'devices' && scope === managementContextScope() && venueId === managerDeviceVenue()?.id;
   const details = el('dl', 'details');
   const { uuid, sn } = deviceIdentifiers(device);
-  for (const [label, value] of [['设备', device.remarkName || device.name], ['设备 UUID', uuid], ['设备 SN', sn], ['所属商户', merchantName()], ['所属场地', device.venueName || item.venue?.name]]) {
+  for (const [label, value] of [['设备', device.name], ['设备 UUID', uuid], ['设备 SN', sn], ['所属商户', merchantName()], ['所属场地', device.venueName || item.venue?.name]]) {
     if (value) append(details, el('dt', '', label), el('dd', '', value));
   }
   ui.form.append(details, el('p', 'notice', '删除后设备将从设备列表移除，历史租赁订单仍可查询。'));
@@ -1316,19 +1370,27 @@ function renderMerchantContext() {
   });
   append(container, el('span', 'merchant-context-label', '当前商户'), select);
 }
-async function refreshMerchants() {
+async function refreshMerchants({ restoreFromUrl = false } = {}) {
   if (state.user?.role !== 'root') return;
   const generation = ++state.merchantRefreshGeneration, actorId = state.user.id, loginGeneration = state.loginGeneration, merchantGeneration = state.merchantGeneration;
-  const response = await api('/rental/admin/merchants');
-  if (state.user?.role !== 'root' || state.user.id !== actorId || loginGeneration !== state.loginGeneration || generation !== state.merchantRefreshGeneration || merchantGeneration !== state.merchantGeneration) return;
+  const current = () => state.user?.role === 'root' && state.user.id === actorId && loginGeneration === state.loginGeneration && generation === state.merchantRefreshGeneration && merchantGeneration === state.merchantGeneration;
+  const response = await api('/rental/admin/merchants', { requestCurrent: current });
+  if (!current()) return;
   if (!Array.isArray(response.items)) throw new Error('商户列表响应无效');
   state.merchants = response.items;
+  if (restoreFromUrl) {
+    const id = urlMerchantId();
+    state.merchant = state.merchants.find(value => value.id === (id === undefined ? state.merchantId : id)) || null;
+    state.merchantId = state.merchant?.id ?? null;
+    return;
+  }
   const merchant = state.merchants.find(value => String(value.id) === String(state.merchantId));
   if (merchant) state.merchant = merchant;
   else {
     const lostRentalScope = state.merchantId && isRentalRecordsPage(state.page);
     if (state.merchantId) { if (state.page !== 'merchants') state.sequence++; state.merchantGeneration++; }
     state.merchant = null; state.merchantId = null;
+    syncMerchantUrl();
     if (lostRentalScope) {
       resetRentalRecordFilters();
       document.querySelectorAll('dialog').forEach(dialog => dialog.close());

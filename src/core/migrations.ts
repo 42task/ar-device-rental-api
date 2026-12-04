@@ -6,7 +6,7 @@ import { migrateMemberships } from '../auth/migrations';
 import { migrateApplications } from '../applications/migrations';
 import { archiveDevicePricing, backfillDeviceAndOrderIdentifiers, backfillDeviceSerialNumbers, checkNormalizedDeviceUuids } from '../devices/migrations';
 
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 25;
 const CURRENT_ROLE_ENUM = "enum('user','manager','adminer','root')";
 const LEGACY_ROLE_ENUM = "enum('user','manager','admin','root')";
 const TRANSITIONAL_ROLE_ENUM = "enum('user','manager','admin','root','adminer')";
@@ -196,6 +196,8 @@ export async function migrate(db: Database, root = process.cwd()): Promise<void>
           alreadyApplied: async (db: Database) => !!await db.one(
             "SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME='ar_rental_order' AND CONSTRAINT_NAME='chk_ar_rental_order_identifier_present' AND CONSTRAINT_TYPE='CHECK' AND ENFORCED='YES'") },
         { version: 24, filename: '024-device-identifier-backfill.sql', runInTransaction: backfillDeviceAndOrderIdentifiers },
+        { version: 25, filename: '025-drop-device-remark-name.sql',
+          alreadyApplied: async (db: Database) => !await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'") },
       ]) {
         const source = await readFile(resolve(root, 'database', step.filename), 'utf8');
         const checksum = createHash('sha256').update(source).digest('hex');

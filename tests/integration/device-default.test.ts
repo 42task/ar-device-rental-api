@@ -74,33 +74,6 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL device registra
     });
   });
 
-  it.each([false, true])('upgrades schema 16 and preserves device data (column already added: %s)', async columnAlreadyAdded => {
-    await withTestDatabase(async db => {
-      await migrate(db);
-      await db.execute('ALTER TABLE ar_device DROP COLUMN remark_name');
-      await db.execute('DELETE FROM ar_schema_migration WHERE version>=17');
-      await db.execute('UPDATE ar_schema_meta SET version=16 WHERE name=?', ['ar-device-rental-api']);
-
-      const venue = await seedVenue(db);
-      const previous = { uuid: '00000000-0000-4000-8000-000000000005', name: '原设备名称', venue_id: venue.id };
-      await db.insert('ar_device', previous);
-      if (columnAlreadyAdded) {
-        await db.execute(await readFile(resolve('database/017-device-remark-name.sql'), 'utf8'));
-      }
-
-      await migrate(db);
-      expect(await db.one('SELECT version FROM ar_schema_meta')).toEqual({ version: SCHEMA_VERSION });
-      expect(await db.one('SELECT uuid,name,venue_id,remark_name FROM ar_device')).toEqual({ ...previous, remark_name: '' });
-      const applied = await db.one('SELECT checksum,applied_ms FROM ar_schema_migration WHERE version=17');
-      expect(applied?.checksum).toMatch(/^[a-f0-9]{64}$/);
-
-      await db.execute('UPDATE ar_device SET remark_name=? WHERE uuid=?', ['一楼备用机', previous.uuid]);
-      await migrate(db);
-      expect(await db.one('SELECT uuid,name,venue_id,remark_name FROM ar_device')).toEqual({ ...previous, remark_name: '一楼备用机' });
-      expect(await db.one('SELECT checksum,applied_ms FROM ar_schema_migration WHERE version=17')).toEqual(applied);
-    });
-  });
-
   it.each(['schema 17', 'schema 18', 'constraints already applied'])('enforces optional, separately unique device identifiers from %s', async startingPoint => {
     await withTestDatabase(async db => {
       await migrate(db);
@@ -294,19 +267,17 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL device registra
       const duplicate = await request(app).post('/api/v2/rental/devices').set('Authorization', bearer).send({ uuid: iosUuid, type: 'rs2', venueId: venue.id });
       expect(duplicate.status).toBe(200);
       expect(duplicate.body).toMatchObject({ created: false, device: { uuid: iosUuid, type: 'ios' } });
-      const remarks = ['一楼备用机', '二楼备用机'];
-      const concurrent = await Promise.all(remarks.map(remarkName => request(app).post('/api/v2/rental/devices').set('Authorization', bearer)
-        .send({ sn: '0000000000000320', type: 'rs2', venueId: venue.id, remarkName })));
+      const names = ['一楼备用机', '二楼备用机'];
+      const concurrent = await Promise.all(names.map(name => request(app).post('/api/v2/rental/devices').set('Authorization', bearer)
+        .send({ sn: '0000000000000320', type: 'rs2', venueId: venue.id, name })));
       expect(concurrent.map(result => result.status)).toEqual([200, 200]);
       expect(concurrent.map(result => result.body.created).sort()).toEqual([false, true]);
       expect(concurrent[0].body.device).toEqual(concurrent[1].body.device);
       expect(concurrent[0].body.device.type).toBe('Rokid Studio2');
-      const savedRemark = remarks[concurrent.findIndex(result => result.body.created)];
+      const savedName = names[concurrent.findIndex(result => result.body.created)];
       const device = concurrent[0].body.device;
-      expect(device.remarkName).toBe(savedRemark);
-      const change = await request(app).patch(`/api/v2/rental/devices/${device.id}/remark`).set('Authorization', bearer).send({ remarkName: '未经授权的备注' });
-      expect(change.status).toBe(403);
-      expect(await db.one('SELECT remark_name FROM ar_device WHERE id=?', [device.id])).toEqual({ remark_name: savedRemark });
+      expect(device.name).toBe(savedName);
+      expect(await db.one('SELECT name FROM ar_device WHERE id=?', [device.id])).toEqual({ name: savedName });
       await migrate(db);
       expect(Number((await db.one('SELECT COUNT(*) AS total FROM ar_device'))!.total)).toBe(cases.length + 1);
       expect(Number((await db.one('SELECT COUNT(*) AS total FROM ar_rental_config'))!.total)).toBe(0);
@@ -388,7 +359,7 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL device registra
       expect((await patch(deviceId, { name: '错误商户' }, root.bearer, otherMerchantId)).status).toBe(404);
       expect((await remove(deviceId, root.bearer, otherMerchantId)).status).toBe(404);
       expect((await patch(deviceId, { name: '无权限' }, viewer.bearer)).status).toBe(403);
-      expect((await patch(deviceId, { name: '不能部分写入', remarkName: '无权限' }, manager.bearer)).status).toBe(403);
+      expect((await patch(deviceId, { name: '不能部分写入', remarkName: '旧字段' }, manager.bearer)).status).toBe(422);
       expect((await patch(deviceId, { uuid: usedUuid, name: '重复 UUID 不得写入' })).status).toBe(409);
       expect((await patch(deviceId, { sn: secondSn })).status).toBe(409);
       expect((await patch(deviceId, { uuid: 'legacy-text-uuid' })).status).toBe(422);
@@ -414,9 +385,9 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL device registra
       expect(await read()).toMatchObject({ name: '正常资料编辑', uuid: null, sn: firstSn });
 
       await db.execute("UPDATE ar_rental_order SET refund_status='SUCCESS',settled_ms=? WHERE id=?", [now, order.id]);
-      const updated = await patch(deviceId, { name: '更新设备', type: 'rs3', uuid: newUuid, sn: null, remarkName: ' 换标识  ' });
+      const updated = await patch(deviceId, { name: '更新设备', type: 'rs3', uuid: newUuid, sn: null });
       expect(updated.status).toBe(200);
-      expect(updated.body).toMatchObject({ device: { id: deviceId, uuid: newUuid, sn: null, name: '更新设备', type: 'Rokid Studio3', remarkName: '换标识' }, requiresNewQr: true });
+      expect(updated.body).toMatchObject({ device: { id: deviceId, uuid: newUuid, sn: null, name: '更新设备', type: 'Rokid Studio3' }, requiresNewQr: true });
       expect(await read()).toEqual({ name: '更新设备', device_type: 'Rokid Studio3', uuid: newUuid, sn: null });
       const retiredSn = await request(app).get(`${base}/context`).set('Authorization', root.bearer).query({ sn: firstSn });
       expect(retiredSn.body).toMatchObject({ state: 'UNREGISTERED', device: null, actions: { canCreate: false } });

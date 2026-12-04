@@ -34,11 +34,11 @@ export async function readDevicePage(db: Database, query: DevicePageQuery): Prom
   const uuidKey = isDeviceUuid(search) ? deviceIdentifierKey(search, 'uuid') : null;
   if (search) {
     const exactUuidMatch = uuidKey === null ? '' : ' OR d.current_uuid=?';
-    predicates.push(`(d.uuid LIKE ? ESCAPE '=' OR d.sn LIKE ? ESCAPE '=' OR d.name LIKE ? ESCAPE '=' OR d.remark_name LIKE ? ESCAPE '='${exactUuidMatch})`);
+    predicates.push(`(d.uuid LIKE ? ESCAPE '=' OR d.sn LIKE ? ESCAPE '=' OR d.name LIKE ? ESCAPE '='${exactUuidMatch})`);
   }
   const pattern = '%' + search.replace(/[=%_]/g, '=$&') + '%';
   const where = ' WHERE ' + predicates.join(' AND ');
-  const values = [...(scoped ? [merchantId] : []), ...(venueId !== undefined ? [venueId] : []), ...(search ? [pattern, pattern, pattern, pattern] : []), ...(uuidKey === null ? [] : [uuidKey])];
+  const values = [...(scoped ? [merchantId] : []), ...(venueId !== undefined ? [venueId] : []), ...(search ? [pattern, pattern, pattern] : []), ...(uuidKey === null ? [] : [uuidKey])];
   const [count, rows] = await Promise.all([
     db.one('SELECT COUNT(*) AS total FROM ar_device d' + where, values),
     db.query(`SELECT d.*,${allMerchants ? 'm.id AS merchant_record_id,m.name AS merchant_name,' : ''}v.id AS venue_record_id,v.merchant_id AS venue_merchant_id,v.name AS venue_name,

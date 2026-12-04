@@ -30,8 +30,8 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       await migrate(db); await migrate(db);
       expect((await db.one('SELECT version FROM ar_schema_meta'))!.version).toBe(SCHEMA_VERSION);
       const journal = await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration ORDER BY version');
-      expect(journal.map(row => row.version)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
-      expect(await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'")).toMatchObject({ Null: 'NO', Default: '' });
+      expect(journal.map(row => row.version)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]);
+      expect(await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'")).toBeNull();
       expect(await db.one("SHOW COLUMNS FROM ar_rental_config WHERE Field='use_fee_cents'")).toBeNull();
       const appId = 'wx03dbf50c15cac06f';
       const client = new WeChatClient({ appId, appSecret: 'synthetic-application-secret', payEnabled: false, allowEnvironmentFallback: false,
@@ -77,19 +77,18 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       expect(merchant.body.merchant).toMatchObject({ miniappOwnerId: 1, origin: 'https://d.4mr.cn', appId, paymentReady: true, configuration: { hasAppSecret: true } });
       const venue = await request(app).post('/api/v2/rental/admin/venues').set('Authorization', rootToken).set('X-Merchant-Id', String(merchantId)).send({ name: 'Synthetic venue', useFeeCents: 2000, depositCents: 8000 });
       expect(venue.status).toBe(200);
-      const uuid = '00000000-0000-4000-8000-000000000101';
-      const device = await request(app).post('/api/v2/rental/devices').set('Authorization', rootToken).set('X-Merchant-Id', String(merchantId)).send({ uuid, name: 'synthetic-device', venueId: venue.body.venue.id, remarkName: '一楼备用机' });
+      const device = await request(app).post('/api/v2/rental/devices').set('Authorization', rootToken).set('X-Merchant-Id', String(merchantId)).send({ uuid: '00000000-0000-4000-8000-000000000301', venueId: venue.body.venue.id, name: '01 号机' });
       expect(device.status).toBe(200);
-      expect(device.body.device.remarkName).toBe('一楼备用机');
-      const rename = await request(app).patch(`/api/v2/rental/devices/${device.body.device.id}/remark`).set('Authorization', rootToken).set('X-Merchant-Id', String(merchantId)).send({ remarkName: '二楼备用机' });
+      expect(device.body.device.name).toBe('01 号机');
+      const rename = await request(app).patch(`/api/v2/rental/devices/${device.body.device.id}`).set('Authorization', rootToken).set('X-Merchant-Id', String(merchantId)).send({ name: '02 号机' });
       expect(rename.status).toBe(200);
-      expect(await db.one('SELECT name,remark_name FROM ar_device WHERE id=?', [device.body.device.id])).toEqual({ name: 'synthetic-device', remark_name: '二楼备用机' });
+      expect(await db.one('SELECT name FROM ar_device WHERE id=?', [device.body.device.id])).toEqual({ name: '02 号机' });
       expect((await request(app).patch(`/api/v2/rental/devices/${device.body.device.id}/config`).set('Authorization', rootToken).set('X-Merchant-Id', String(merchantId)).send({ enabled: true, version: 0 })).status).toBe(200);
       const customer = await login('customer'), bearer = 'Bearer ' + customer.token.accessToken;
       expect(customer.user.merchantId).toBeNull();
-      const customerContext = await request(app).get('/api/v2/rental/devices/context').set('Authorization', bearer).query({ uuid });
+      const customerContext = await request(app).get('/api/v2/rental/devices/context').set('Authorization', bearer).query({ uuid: '00000000-0000-4000-8000-000000000301' });
       expect(customerContext.status).toBe(200);
-      expect(customerContext.body.device).not.toHaveProperty('remarkName');
+      expect(customerContext.body.device.name).toBe('02 号机');
       const reserve = () => request(app).post('/api/v2/rentals').set('Authorization', bearer).send({ deviceId: device.body.device.id, priceVersion: 1, venuePriceVersion: 1, idempotencyKey: 'synthetic-architecture-reservation' });
       const unverified = await reserve();
       expect(unverified.status).toBe(403);
@@ -101,7 +100,7 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       const reservation = await reserve();
       expect(reservation.status).toBe(201);
       const stored = (await db.one('SELECT * FROM ar_rental_order WHERE id=?', [reservation.body.rental.id]))!;
-      expect(stored).toMatchObject({ merchant_id: merchantId, payment_config_id: configId, mch_id: '2000000001', total_cents: 10000 });
+      expect(stored).toMatchObject({ device_name: '02 号机', merchant_id: merchantId, payment_config_id: configId, mch_id: '2000000001', total_cents: 10000 });
       const invalid = await request(app).patch(`/api/v2/rental/admin/merchants/${merchantId}`).set('Authorization', rootToken).send({ credentials: { privateKey: 'malformed-synthetic-key' } });
       expect(invalid.status).toBe(422);
       expect((await registry.row(merchantId)).active_config_id).toBe(configId);
@@ -121,7 +120,26 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       expect(restored.config.mchId).toBe(stored.mch_id); expect(restored.isPaymentReady()).toBe(true);
       await migrate(db);
       expect(await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration ORDER BY version')).toEqual(journal);
+
       expect((await db.one('SELECT total_cents,mch_id,payment_config_id FROM ar_rental_order WHERE id=?', [stored.id]))!).toMatchObject({ total_cents: 10000, mch_id: '2000000001', payment_config_id: configId });
+
+      // Recreate the previous schema with a real device, private remark and historical order.
+      await db.execute("ALTER TABLE ar_device ADD COLUMN remark_name varchar(255) NOT NULL DEFAULT ''");
+      await db.execute('UPDATE ar_device SET remark_name=? WHERE id=?', ['内部设备备注', device.body.device.id]);
+      await db.execute('DELETE FROM ar_schema_migration WHERE version=25');
+      await db.execute('UPDATE ar_schema_meta SET version=24');
+      await migrate(db);
+      expect(await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'")).toBeNull();
+      expect(await db.one('SELECT name FROM ar_device WHERE id=?', [device.body.device.id])).toEqual({ name: '02 号机' });
+      expect(await db.one('SELECT * FROM ar_rental_order WHERE id=?', [stored.id])).toEqual(stored);
+      expect(await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration WHERE version<25 ORDER BY version')).toEqual(journal.slice(0, -1));
+
+      // MySQL can commit the column drop before the migration journal is written.
+      await db.execute('DELETE FROM ar_schema_migration WHERE version=25');
+      await db.execute('UPDATE ar_schema_meta SET version=24');
+      await migrate(db);
+      expect(await db.one('SELECT version FROM ar_schema_meta')).toEqual({ version: SCHEMA_VERSION });
+      expect(await db.one('SELECT checksum FROM ar_schema_migration WHERE version=25')).toEqual({ checksum: journal.at(-1)?.checksum });
       await db.execute('UPDATE ar_schema_migration SET checksum=? WHERE version=13', ['0'.repeat(64)]);
       await expect(migrate(db)).rejects.toThrow('was modified');
     } finally { await db?.close(); await control.query(`DROP DATABASE IF EXISTS ${database}`); await control.end(); }
