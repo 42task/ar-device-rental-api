@@ -38,6 +38,13 @@ export async function requireVerifiedPhone(db: Database, principal: RentalPrinci
   return row;
 }
 
+/** Join the current verified phone (p) to the AppID and user on a rental order (o). */
+export const verifiedOrderPhoneBinding = `ar_user_phone p ON p.user_id=o.user_id
+  AND CONVERT(p.appid USING utf8mb4) COLLATE utf8mb4_bin=o.appid COLLATE utf8mb4_bin AND p.verified_ms>0
+  AND EXISTS (SELECT 1 FROM ar_user_wechat_identity i
+    WHERE i.user_id=p.user_id AND i.appid=p.appid AND i.status='active'
+      AND (p.identity_id IS NULL OR p.identity_id=i.id))`;
+
 export class PhoneBinding {
   constructor(private readonly db: Database, private readonly defaultClient: WeChatClient, private readonly auth: RentalAuth, private readonly now: () => number = Date.now) {}
   private get client(): WeChatClient { return entryMerchant()?.client ?? this.defaultClient; }
