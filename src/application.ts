@@ -10,6 +10,7 @@ import { AdminAuth } from './admin/auth';
 import { registerManagement } from './admin/management';
 import { registerRentalEvents } from './admin/rental-events';
 import { registerRenters } from './admin/renters';
+import { registerWiki } from './admin/wiki';
 import { SCHEMA_VERSION } from './core/migrations';
 import { PhoneBinding } from './auth/phone';
 import { registerProfile } from './auth/profile';
@@ -22,7 +23,7 @@ import { requireManager } from './core/roles';
 import { registerVenues } from './venues';
 import { clientCapabilities, requireClientProtocol } from './core/client-protocol';
 
-interface ApplicationOptions { db?: Database; client?: WeChatClient; auth?: RentalAuth; merchants?: MerchantRegistry | false }
+interface ApplicationOptions { db?: Database; client?: WeChatClient; auth?: RentalAuth; merchants?: MerchantRegistry | false; wikiRoot?: string }
 
 export function createApplication(options: ApplicationOptions = {}) {
   const db = options.db ?? new Database();
@@ -118,10 +119,11 @@ export function createApplication(options: ApplicationOptions = {}) {
   registerManagement(router, db, auth, rentals);
   registerRentalEvents(router, db, auth);
   registerRenters(router, db, auth);
+  registerWiki(app, router, db, admin, options.wikiRoot);
   router.mount(app);
   app.get(/^\/admin$/, (_req, res) => res.redirect(302, '/admin/'));
   app.use('/admin/', (_req, res, next) => {
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data: blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data: blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'; object-src 'none'");
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();

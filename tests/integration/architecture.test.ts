@@ -30,7 +30,9 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       await migrate(db); await migrate(db);
       expect((await db.one('SELECT version FROM ar_schema_meta'))!.version).toBe(SCHEMA_VERSION);
       const journal = await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration ORDER BY version');
-      expect(journal.map(row => row.version)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]);
+      expect(journal.map(row => row.version)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
+      expect(await db.one('SELECT id,merchant_id,version FROM ar_wiki_owner')).toEqual({ id: 1, merchant_id: null, version: 0 });
+      expect(await db.query('SELECT id FROM ar_wiki_share')).toEqual([]);
       expect(await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'")).toBeNull();
       expect(await db.one("SHOW COLUMNS FROM ar_rental_config WHERE Field='use_fee_cents'")).toBeNull();
       const appId = 'wx03dbf50c15cac06f';
@@ -126,20 +128,20 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       // Recreate the previous schema with a real device, private remark and historical order.
       await db.execute("ALTER TABLE ar_device ADD COLUMN remark_name varchar(255) NOT NULL DEFAULT ''");
       await db.execute('UPDATE ar_device SET remark_name=? WHERE id=?', ['内部设备备注', device.body.device.id]);
-      await db.execute('DELETE FROM ar_schema_migration WHERE version=25');
+      await db.execute('DELETE FROM ar_schema_migration WHERE version>=25');
       await db.execute('UPDATE ar_schema_meta SET version=24');
       await migrate(db);
       expect(await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'")).toBeNull();
       expect(await db.one('SELECT name FROM ar_device WHERE id=?', [device.body.device.id])).toEqual({ name: '02 号机' });
       expect(await db.one('SELECT * FROM ar_rental_order WHERE id=?', [stored.id])).toEqual(stored);
-      expect(await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration WHERE version<25 ORDER BY version')).toEqual(journal.slice(0, -1));
+      expect(await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration WHERE version<25 ORDER BY version')).toEqual(journal.filter(row => Number(row.version) < 25));
 
       // MySQL can commit the column drop before the migration journal is written.
-      await db.execute('DELETE FROM ar_schema_migration WHERE version=25');
+      await db.execute('DELETE FROM ar_schema_migration WHERE version>=25');
       await db.execute('UPDATE ar_schema_meta SET version=24');
       await migrate(db);
       expect(await db.one('SELECT version FROM ar_schema_meta')).toEqual({ version: SCHEMA_VERSION });
-      expect(await db.one('SELECT checksum FROM ar_schema_migration WHERE version=25')).toEqual({ checksum: journal.at(-1)?.checksum });
+      expect(await db.one('SELECT checksum FROM ar_schema_migration WHERE version=25')).toEqual({ checksum: journal.find(row => Number(row.version) === 25)?.checksum });
       await db.execute('UPDATE ar_schema_migration SET checksum=? WHERE version=13', ['0'.repeat(64)]);
       await expect(migrate(db)).rejects.toThrow('was modified');
     } finally { await db?.close(); await control.query(`DROP DATABASE IF EXISTS ${database}`); await control.end(); }
