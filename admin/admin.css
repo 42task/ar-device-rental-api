@@ -642,3 +642,27 @@ dialog::backdrop { background: #10244766; }
   .page-heading-actions button { flex: 1 1 auto; }
   .breadcrumb { overflow-wrap: anywhere; }
 }
+
+/* Wiki panel inside the existing Admin workspace. */
+.wiki-page { display: grid; gap: 16px; min-width: 0; }
+.wiki-card { padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--radius); }
+.wiki-card h2 { margin: 0; font-size: 17px; }
+.wiki-card p { margin: 6px 0 12px; }
+.wiki-card-heading, .wiki-form, .wiki-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wiki-card-heading { justify-content: space-between; gap: 12px; }
+.wiki-field { display: grid; gap: 4px; flex: 0 1 320px; max-width: 100%; }
+.wiki-field select, .wiki-created-link input { width: 100%; }
+.wiki-form { align-items: end; }
+.wiki-created-link:empty { display: none; }
+.wiki-created-link .wiki-actions { margin-top: 8px; }
+.wiki-created-link a { display: inline-flex; align-items: center; min-height: 40px; padding: 0 12px; text-decoration: none; }
+.wiki-link-list { margin: 12px 0 0; padding: 0; list-style: none; max-height: min(36vh, 320px); overflow: auto; }
+.wiki-link-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); }
+.wiki-link-row strong { overflow-wrap: anywhere; }
+.wiki-frame { width: 100%; min-height: max(580px, 78vh); display: block; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+@media (max-width: 600px) {
+  .wiki-card { padding: 12px; }
+  .wiki-field { flex-basis: 100%; }
+  .wiki-link-row { align-items: flex-start; }
+  .wiki-frame { min-height: 72vh; }
+}

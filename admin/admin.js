@@ -1,5 +1,8 @@
 const API = '/api/v2';
 const AUTH = '/rental/admin/auth';
+const WIKI_ACCESS = AUTH + '/wiki-access';
+const WIKI_LINKS = AUTH + '/wiki-links';
+let wikiChannel = null;
 const CLIENT_PROTOCOL = 2;
 let clientBuild = 'admin-protocol2-dev', clientCapabilities = null, capabilitiesRequest = null;
 async function requireClientProtocol() {
@@ -15,7 +18,7 @@ async function requireClientProtocol() {
   if (CLIENT_PROTOCOL < clientCapabilities.minClientProtocol) { const error = new Error('当前后台需要更新，请刷新页面后重试。历史订单仍可查询。'); error.status = 426; error.code = 'CLIENT_UPGRADE_REQUIRED'; throw error; }
 }
 const app = document.querySelector('#app');
-const state = { user: null, merchant: null, managementMerchant: null, merchants: [], merchantId: null, merchantGeneration: 0, merchantRefreshGeneration: 0, deviceVenue: { scope: '', items: [], selectedId: null }, page: 'overview', sequence: 0, timer: null, challenge: null, loginGeneration: 0, filters: { devices: { page: 1, search: '' }, orders: { page: 1, search: '', status: '' }, users: { page: 1, search: '', scope: 'employees' } } };
+const state = { user: null, merchant: null, managementMerchant: null, wikiAccess: null, wikiRequest: null, merchants: [], merchantId: null, merchantGeneration: 0, merchantRefreshGeneration: 0, deviceVenue: { scope: '', items: [], selectedId: null }, page: 'overview', sequence: 0, timer: null, challenge: null, loginGeneration: 0, filters: { devices: { page: 1, search: '' }, orders: { page: 1, search: '', status: '' }, users: { page: 1, search: '', scope: 'employees' } } };
 function resetRentalRecordFilters() {
   state.filters['rental-events'] = { page: 1, search: '', event: '', rentalId: '' };
   state.filters.renters = { page: 1, search: '', deviceUuid: '', deviceSn: '' };
@@ -37,7 +40,7 @@ const rentalEventLabels = {
   REFUND_EXCEPTION: ['退款异常', 'amber'],
 };
 let dialogSequence = 0;
-const pages = { overview: ['运营总览', 'OVERVIEW', '设备与租赁状态，一目了然。'], venues: ['场地', 'VENUES', '场地隶属当前商户，设备按所属场地的租金与押金收费。'], devices: ['设备管理', 'DEVICES', '设备绑定本商户场地，商户归属由场地继承；管理设备租赁开关。'], orders: ['租赁订单', 'RENTALS', '查看当前商户租赁记录及服务端确认的支付、退款状态。'], 'rental-events': ['租赁日志', 'RENTAL LOG', '查看当前商户的设备预留、支付、归还和退款事件。'], renters: ['历史租客', 'RENTERS', '查看在当前商户开始过租赁的用户。'], users: ['权限管理', 'ACCESS', '按当前商户及权限管理用户身份。'], merchants: ['商户管理', 'MERCHANTS', '管理商户资料及收款配置，统一使用平台小程序入口。'], branding: ['品牌设置', 'BRANDING', '设置本商户通用的小程序显示名称与 Logo。'] };
+const pages = { wiki: ['基辅号 AR Wiki', 'WIKI', '查看点位、素材与团队资料。'], overview: ['运营总览', 'OVERVIEW', '设备与租赁状态，一目了然。'], venues: ['场地', 'VENUES', '场地隶属当前商户，设备按所属场地的租金与押金收费。'], devices: ['设备管理', 'DEVICES', '设备绑定本商户场地，商户归属由场地继承；管理设备租赁开关。'], orders: ['租赁订单', 'RENTALS', '查看当前商户租赁记录及服务端确认的支付、退款状态。'], 'rental-events': ['租赁日志', 'RENTAL LOG', '查看当前商户的设备预留、支付、归还和退款事件。'], renters: ['历史租客', 'RENTERS', '查看在当前商户开始过租赁的用户。'], users: ['权限管理', 'ACCESS', '按当前商户及权限管理用户身份。'], merchants: ['商户管理', 'MERCHANTS', '管理商户资料及收款配置，统一使用平台小程序入口。'], branding: ['品牌设置', 'BRANDING', '设置本商户通用的小程序显示名称与 Logo。'] };
 const roles = {
   user: { label: '普通用户', rank: 0, description: '可以租赁设备、查询自己的订单与退款进度，不能管理设备或办理退款。' },
   manager: { label: '设备管理员', rank: 1, description: '可在所属商户选择景点并查看该景点设备；在小程序管理设备、确认归还及退款。' },
@@ -54,6 +57,7 @@ const brandingThemes = { aero: ['晴空蓝', '清爽明亮，轻盈科技感'], 
 function isRentalRecordsPage(page) { return page === 'rental-events' || page === 'renters'; }
 function canOpenPage(page) {
   if (!Object.hasOwn(pages, page)) return false;
+  if (page === 'wiki') return canOpenWiki();
   if (page === 'rental-events') return canUseAdmin(state.user?.role);
   if (page === 'renters') return canViewRenters(state.user?.role);
   if (page === 'users') return canManageUsers(state.user?.role);
@@ -105,6 +109,7 @@ function renderManagerVenuePrompt(content) {
 function merchantParentTitle() { return state.user?.role === 'root' ? '商户管理' : '我的商户'; }
 function applyManagementSession(session) {
   state.user = session.user;
+  state.wikiAccess = null; state.wikiRequest = null;
   userLookupPhone = '';
   resetRentalRecordFilters();
   if (state.filters.users.scope === 'phone' || session.user.role !== 'root') state.filters.users.scope = 'employees';
@@ -227,6 +232,11 @@ function showConnectionError(error) {
 }
 async function enterManagementSession(session) {
   applyManagementSession(session);
+  if (state.user.role === 'adminer' && managementMerchantId()) {
+    const wikiLogin = state.loginGeneration;
+    try { await refreshWikiAccess(); } catch { /* Keep the rest of Admin available. */ }
+    if (wikiLogin !== state.loginGeneration || !state.user) return;
+  }
   if (state.user.role !== 'root' || urlMerchantId() === undefined) return shell();
   const generation = state.loginGeneration;
   app.replaceChildren(el('div', 'boot', '正在确认当前商户…'));
@@ -244,6 +254,7 @@ async function enterManagementSession(session) {
   if (unavailable) toast('链接中的商户不可用，请重新选择');
 }
 function showLogin(reason = '') {
+  state.wikiAccess = null; state.wikiRequest = null;
   userLookupPhone = '';
   resetRentalRecordFilters();
   document.title = '微信扫码登录 · AR设备租赁';
@@ -371,6 +382,12 @@ function shell(merchantsReady = false) {
   for (const [key, name] of [['overview', 'home'], ['devices', 'cube'], ['orders', 'clipboard'], ['rental-events', 'clipboard'], ['renters', 'user'], ['users', 'shield']]) {
     if (canOpenPage(key)) nav.append(navLink(key, name));
   }
+  if (wikiEligibleRole(state.user.role)) {
+    const wikiLink = navLink('wiki', 'clipboard');
+    wikiLink.id = 'wiki-nav';
+    wikiLink.hidden = !canOpenWiki();
+    nav.append(wikiLink);
+  }
   const merchantGroup = el('div', 'nav-group'); merchantGroup.setAttribute('aria-label', merchantParentTitle());
   const merchantLink = navLink('merchants', 'settings', merchantParentTitle()); merchantLink.classList.add('nav-parent');
   const subnav = el('div', 'subnav'); subnav.setAttribute('aria-label', merchantParentTitle() + '子导航');
@@ -419,6 +436,241 @@ function handleLocationChange() {
 window.addEventListener('hashchange', handleLocationChange);
 window.addEventListener('popstate', handleLocationChange);
 function navigate(page) { if (!canOpenPage(page)) return; if (location.hash === '#' + page) { state.page = page; loadPage(); } else location.hash = page; }
+
+function wikiEligibleRole(role) {
+  return role === 'root' || role === 'adminer';
+}
+function canOpenWiki() {
+  return state.user?.role === 'root' || state.user?.role === 'adminer' && state.wikiAccess?.canRead === true;
+}
+function renderWikiNav() {
+  const link = document.querySelector('#wiki-nav');
+  const allowed = canOpenWiki();
+  if (link) link.hidden = !allowed;
+  if (state.page === 'wiki' && !allowed && state.user && document.querySelector('#main-content')) {
+    state.sequence++;
+    document.querySelector('#main-content').replaceChildren();
+    navigate('overview');
+  }
+}
+function refreshWikiAccess({ force = false } = {}) {
+  const actor = state.user;
+  if (!wikiEligibleRole(actor?.role)) return Promise.resolve(null);
+  const login = state.loginGeneration;
+  if (!force && state.wikiRequest?.login === login) return state.wikiRequest.promise;
+  const request = { login };
+  const current = () => state.wikiRequest === request && state.user === actor && state.loginGeneration === login;
+  state.wikiRequest = request;
+  request.promise = api(WIKI_ACCESS, { requestCurrent: current }).then(result => {
+    if (!current()) return null;
+    if (typeof result?.canRead !== 'boolean' || actor.role === 'root' && (!Array.isArray(result.merchants) ||
+      result.merchantId !== null && (!Number.isSafeInteger(result.merchantId) || result.merchantId < 1))) {
+      throw new Error('Wiki 权限响应无效，请重试。');
+    }
+    const merchants = actor.role === 'root'
+      ? result.merchants.filter(item => item && Number.isSafeInteger(item.id) && item.id > 0)
+      : [];
+    state.wikiAccess = { canRead: result.canRead, merchantId: actor.role === 'root' ? result.merchantId : null, merchants };
+    renderWikiNav();
+    return state.wikiAccess;
+  }).catch(error => {
+    if (!current()) return null;
+    state.wikiAccess = null;
+    renderWikiNav();
+    throw error;
+  }).finally(() => {
+    if (state.wikiRequest === request) state.wikiRequest = null;
+  });
+  return request.promise;
+}
+function refreshWikiInOpenShell() {
+  const role = state.user?.role;
+  if (document.visibilityState === 'hidden' || !wikiEligibleRole(role) || role === 'root' && state.page !== 'wiki' ||
+    !document.querySelector('#main-content')) return;
+  const before = state.wikiAccess;
+  const sequence = state.sequence;
+  return refreshWikiAccess().then(access => {
+    if (!access || state.page !== 'wiki' || sequence !== state.sequence || !canOpenWiki()) return;
+    if (before?.canRead !== access.canRead || before?.merchantId !== access.merchantId) return loadPage();
+  }).catch(() => {});
+}
+function startWikiRefresh() {
+  if (!wikiChannel && typeof BroadcastChannel === 'function') {
+    wikiChannel = new BroadcastChannel('ar-rental-wiki-access');
+    wikiChannel.addEventListener('message', event => {
+      if (event.data === 'assignment-changed') refreshWikiInOpenShell();
+    });
+  }
+  window.addEventListener('focus', refreshWikiInOpenShell);
+  document.addEventListener?.('visibilitychange', refreshWikiInOpenShell);
+  window.setInterval?.(refreshWikiInOpenShell, 30_000);
+}
+function checkedWikiLinkPath(value) {
+  if (typeof value !== 'string' || !/^\/api\/v2\/rental\/wiki-share\/[0-9a-f]{64}\/$/.test(value)) {
+    throw new Error('分享链接响应无效，请重试。');
+  }
+  const url = new URL(value, location.origin);
+  if (url.origin !== location.origin) throw new Error('分享链接响应无效，请重试。');
+  return url;
+}
+function renderWikiAssignment(access, current) {
+  const card = el('section', 'card wiki-card'), form = el('form', 'wiki-form');
+  const label = el('label', 'wiki-field'), select = el('select');
+  label.append(el('span', '', 'Wiki 所属商户'), select);
+  const empty = el('option', '', '未指派');
+  empty.value = '';
+  select.append(empty);
+  const statuses = { draft: '待配置', paused: '已暂停' };
+  for (const merchant of access.merchants) {
+    const active = merchant.status === 'active';
+    if (!active && merchant.id !== access.merchantId) continue;
+    const option = el('option', '', merchantLabel(merchant) + (active ? '' : ' · ' + (statuses[merchant.status] || '未启用')));
+    option.value = String(merchant.id);
+    option.disabled = !active;
+    select.append(option);
+  }
+  select.value = access.merchantId === null ? '' : String(access.merchantId);
+  const save = button('保存归属');
+  save.type = 'submit';
+  const status = el('div', 'wiki-status');
+  status.setAttribute('aria-live', 'polite');
+  const refreshSave = () => { save.disabled = select.disabled || select.value === (access.merchantId === null ? '' : String(access.merchantId)); };
+  select.addEventListener('change', refreshSave);
+  refreshSave();
+  append(form, label, save);
+  append(card, el('h2', '', 'Wiki 访问归属'), el('p', '', '指派后，该商户的商户管理员和 root 可在后台查看。更改或清除归属会使已有公开链接失效。'), form, status);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!current() || state.user?.role !== 'root' || save.disabled) return;
+    const merchantId = select.value === '' ? null : Number(select.value);
+    if (merchantId !== null && !access.merchants.some(item => item.id === merchantId && item.status === 'active')) return;
+    select.disabled = true;
+    refreshSave();
+    status.replaceChildren();
+    try {
+      await api(WIKI_ACCESS, { method: 'PUT', body: JSON.stringify({ merchantId }), requestCurrent: current });
+      wikiChannel?.postMessage('assignment-changed');
+      if (!current()) return;
+      toast('Wiki 归属已保存');
+      await loadPage();
+    } catch (error) {
+      if (current()) status.replaceChildren(message(error.message));
+    } finally {
+      if (current()) { select.disabled = false; refreshSave(); }
+    }
+  });
+  return card;
+}
+function renderWikiSharing(current) {
+  const card = el('section', 'card wiki-card'), header = el('div', 'wiki-card-heading');
+  const list = el('ul', 'wiki-link-list'), created = el('div', 'wiki-created-link'), status = el('div', 'wiki-status');
+  list.tabIndex = 0;
+  list.setAttribute('aria-label', '已创建的分享链接');
+  status.setAttribute('aria-live', 'polite');
+  let revision = 0;
+  const showError = error => { if (current()) status.replaceChildren(message(error.message)); };
+  const refresh = async () => {
+    const call = ++revision;
+    try {
+      const result = await api(WIKI_LINKS, { requestCurrent: current });
+      if (!current() || call !== revision) return;
+      if (!Array.isArray(result?.items)) throw new Error('分享链接列表响应无效，请重试。');
+      list.replaceChildren(...result.items.map(item => {
+        const row = el('li', 'wiki-link-row');
+        const id = String(item.id);
+        const description = el('div');
+        append(description, el('strong', '', '分享链接 ' + id), el('div', 'cell-sub', '创建于 ' + time(item.createdAt) + '，到期于 ' + time(item.expiresAt)));
+        const revoke = button('撤销', async event => {
+          if (!current()) return;
+          const control = event.currentTarget;
+          control.disabled = true;
+          status.replaceChildren();
+          try {
+            const result = await api(WIKI_LINKS + '/' + encodeURIComponent(id), { method: 'DELETE', requestCurrent: current });
+            if (!current()) return;
+            if (result?.success !== true) throw new Error('分享链接撤销结果无效，请刷新后重试。');
+            if (created.dataset.wikiLinkId === id) { created.replaceChildren(); delete created.dataset.wikiLinkId; }
+            status.textContent = '分享链接已撤销。';
+            await refresh();
+          } catch (error) {
+            if (current()) { control.disabled = false; showError(error); }
+          }
+        }, 'secondary');
+        revoke.setAttribute('aria-label', '撤销分享链接 ' + id);
+        append(row, description, revoke);
+        return row;
+      }));
+      if (!result.items.length) list.append(el('li', 'cell-sub', '暂无分享链接。'));
+    } catch (error) { if (call === revision) showError(error); }
+  };
+  const create = button('创建 24 小时只读链接', async event => {
+    if (!current()) return;
+    const control = event.currentTarget;
+    control.disabled = true;
+    status.replaceChildren();
+    try {
+      const result = await api(WIKI_LINKS, { method: 'POST', body: '{}', requestCurrent: current });
+      if (!current()) return;
+      const url = checkedWikiLinkPath(result?.urlPath);
+      if (result?.id === undefined || result?.id === null || !Number.isFinite(new Date(result.expiresAt).getTime())) {
+        throw new Error('分享链接响应无效，请重试。');
+      }
+      const field = el('input');
+      field.readOnly = true;
+      field.value = url.href;
+      field.setAttribute('aria-label', '只读分享链接地址');
+      const open = el('a', 'secondary', '打开分享链接');
+      open.href = url.href;
+      open.target = '_blank';
+      open.rel = 'noopener noreferrer';
+      open.setAttribute('referrerpolicy', 'no-referrer');
+      const copy = button('复制链接', async () => {
+        try {
+          await navigator.clipboard.writeText(url.href);
+          status.textContent = '已复制只读分享链接。';
+        } catch {
+          field.select?.();
+          status.textContent = '请复制上方链接地址。';
+        }
+      }, 'secondary');
+      created.dataset.wikiLinkId = String(result.id);
+      created.replaceChildren(el('p', '', '链接到期时间：' + time(result.expiresAt)), field, rowActions(copy, open));
+      status.textContent = '只读分享链接已创建。';
+      await refresh();
+    } catch (error) { showError(error); }
+    finally { if (current()) control.disabled = false; }
+  });
+  const reread = button('刷新链接列表', refresh, 'secondary');
+  append(header, el('h2', '', '只读分享'), rowActions(reread, create));
+  append(card, header, el('p', '', '持链接的访客可在 24 小时内浏览、搜索和查看预览。原件需在后台下载。'), created, status, list);
+  void refresh();
+  return card;
+}
+function rowActions(...children) {
+  return append(el('div', 'wiki-actions'), ...children);
+}
+async function renderWikiPage(content, sequence) {
+  const isOpen = () => sequence === state.sequence && state.page === 'wiki' && !!state.user && canOpenWiki();
+  const access = await refreshWikiAccess({ force: true });
+  if (!isOpen() || !access) return;
+  const root = state.user.role === 'root';
+  const current = () => isOpen() && (root ? state.user.role === 'root' : state.wikiAccess?.canRead === true);
+  const sections = [];
+  if (root) sections.push(renderWikiAssignment(access, current));
+  if (root || access.canRead) sections.push(renderWikiSharing(current));
+  if (access.canRead) {
+    const frame = el('iframe', 'wiki-frame');
+    frame.setAttribute('title', '基辅号 AR 团队 Wiki');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.setAttribute('src', '/api/v2/rental/admin/wiki/');
+    sections.push(frame);
+  } else {
+    sections.push(el('p', 'notice', 'Wiki 尚未开放。请确认商户归属后刷新。'));
+  }
+  content.classList.add('wiki-page');
+  content.replaceChildren(...sections);
+}
+
 function heading(page) {
   const node = el('div', 'page-heading' + (page === 'devices' ? ' device-hero' : ''));
   const scope = managementMerchant();
@@ -470,9 +722,11 @@ async function loadPage({ merchantsReady = false } = {}) {
   const content = el('section'); content.setAttribute('aria-label', pages[page][0]);
   const loading = el('div', 'loading'); loading.setAttribute('role', 'status'); append(loading, el('span', 'spin'), document.createTextNode('正在加载数据…'));
   main.replaceChildren(heading(page), content); content.append(loading);
-  if (page !== 'merchants' && !managementMerchant()) { content.replaceChildren(el('p', 'notice', rentalRecords ? '请先选择要查询的商户。' : '请先选择所属商户；场地与设备必须在商户下管理。'), button('前往' + merchantParentTitle(), () => navigate('merchants'), 'secondary')); return; }
+  if (!['merchants', 'wiki'].includes(page) && !managementMerchant()) { content.replaceChildren(el('p', 'notice', rentalRecords ? '请先选择要查询的商户。' : '请先选择所属商户；场地与设备必须在商户下管理。'), button('前往' + merchantParentTitle(), () => navigate('merchants'), 'secondary')); return; }
   try {
-    if (page === 'merchants') {
+    if (page === 'wiki') {
+      await renderWikiPage(content, sequence);
+    } else if (page === 'merchants') {
       if (state.user.role === 'root' && !merchantsReady) await refreshMerchants();
       if (sequence === state.sequence && state.user) renderMerchants(content);
     } else if (page === 'venues') {
@@ -1664,4 +1918,5 @@ function roleDialog(user, lookupPhone = '') {
     finally { ui.busy(false); update(); }
   });
 }
+startWikiRefresh();
 boot();
