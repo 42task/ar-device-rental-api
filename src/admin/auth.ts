@@ -3,7 +3,7 @@ import type { RentalAuth, RentalPrincipal } from '../auth';
 import type { Context, Row } from '../core/contracts';
 import type { Database } from '../core/database';
 import { ApiError } from '../core/errors';
-import { requireManager, userRole } from '../core/roles';
+import { requireAdminConsole, userRole } from '../core/roles';
 import type { ApiRouter } from '../core/router';
 import type { WeChatClient } from '../payments/wechat';
 import { requireVerifiedPhone } from '../auth/phone';
@@ -122,7 +122,7 @@ export class AdminAuth {
     return { id, expiresAt: iso(now + CHALLENGE_MS), confirmationCode, qrcodeUrl: `/api${BASE}/challenges/${id}/qrcode` };
   }
   private async scan(ctx: Context): Promise<Row> {
-    const principal = await this.auth.authenticateBearer(ctx); requireManager(principal.user);
+    const principal = await this.auth.authenticateBearer(ctx); requireAdminConsole(principal.user);
     await requireVerifiedPhone(this.db, principal);
     return this.db.transaction(async db => {
       const row = await this.challenge(db, ctx, false, true);
@@ -136,7 +136,7 @@ export class AdminAuth {
     });
   }
   private async confirm(ctx: Context): Promise<Row> {
-    const principal = await this.auth.authenticateBearer(ctx); requireManager(principal.user);
+    const principal = await this.auth.authenticateBearer(ctx); requireAdminConsole(principal.user);
     await requireVerifiedPhone(this.db, principal);
     if (typeof ctx.body.approved !== 'boolean') throw new ApiError(422, '请选择确认或取消登录');
     return this.db.transaction(async db => {
@@ -147,7 +147,7 @@ export class AdminAuth {
         const user = entryMerchant() ? await findIdentityUser(db, Number(principal.user.id), this.auth.appId, principal.identityId, true) : await db.one('SELECT * FROM ar_user WHERE id=? AND appid=? FOR UPDATE', [principal.user.id, this.auth.appId]);
         if (!user) throw new ApiError(401, '当前微信账号已失效，请重新登录');
         if (entryMerchant()) { requireAccountScope(user); if (Number(user.auth_version) !== Number(row.auth_version) || Number(user.auth_version) !== principal.authVersion) throw new ApiError(401, '账号归属已变更，请重新扫码'); }
-        requireManager(user);
+        requireAdminConsole(user);
         await requireVerifiedPhone(db, { ...principal, user });
         await db.execute('UPDATE ar_admin_login_challenge SET status=? WHERE id=?', [desired, row.id]);
         row.status = desired;
@@ -165,13 +165,14 @@ export class AdminAuth {
       const user = entryMerchant() ? await findIdentityUser(db, Number(row.scanned_user_id), this.auth.appId, undefined, true) : await db.one('SELECT * FROM ar_user WHERE id=? AND appid=? FOR UPDATE', [row.scanned_user_id, this.auth.appId]);
       if (!user || typeof user.openid !== 'string' || !user.openid) throw new ApiError(401, '当前微信账号已失效，请重新登录');
       if (entryMerchant()) { requireAccountScope(user); if (Number(user.auth_version) !== Number(row.auth_version)) throw new ApiError(401, '账号归属已变更，请重新扫码'); }
-      requireManager(user);
+      requireAdminConsole(user);
       await requireVerifiedPhone(db, { user, appid: this.auth.appId, openid: user.openid, ...(entryMerchant() ? { identityId: Number(user.identity_id) } : {}) });
-      if (entryMerchant()) await db.execute('INSERT INTO ar_admin_session (id,user_id,appid,created_ms,expires_ms,merchant_id,identity_id,auth_version,origin,application_id) VALUES (?,?,?,?,?,?,?,?,?,?)', [hash(token), user.id, this.auth.appId, now, now + SESSION_MS, userRole(user) === 'root' ? null : Number(user.merchant_id), Number(user.identity_id), Number(user.auth_version), this.origin(ctx), entryMerchant()!.id]);
+      if (entryMerchant()) await db.execute('INSERT INTO ar_admin_session (id,user_id,appid,created_ms,expires_ms,merchant_id,identity_id,auth_version,origin,application_id) VALUES (?,?,?,?,?,?,?,?,?,?)', [hash(token), user.id, this.auth.appId, now, now + SESSION_MS, ['root', 'developer'].includes(userRole(user)) ? null : Number(user.merchant_id), Number(user.identity_id), Number(user.auth_version), this.origin(ctx), entryMerchant()!.id]);
       else await db.execute('INSERT INTO ar_admin_session (id,user_id,appid,created_ms,expires_ms) VALUES (?,?,?,?,?)', [hash(token), user.id, this.auth.appId, now, now + SESSION_MS]);
       await db.execute("UPDATE ar_admin_login_challenge SET status='consumed',consumed_ms=? WHERE id=?", [now, row.id]);
       const previous = this.cookie(ctx, SESSION_COOKIE);
       if (previous) await db.execute('UPDATE ar_admin_session SET revoked_ms=? WHERE id=? AND revoked_ms IS NULL', [now, hash(previous)]);
+      if (userRole(user) === 'developer') return { user: publicUser(user), expiresAt: iso(now + SESSION_MS) };
       const managementMerchant = userRole(user) === 'root' ? null : await this.managementMerchant(db, user);
       return { user: publicUser(user), expiresAt: iso(now + SESSION_MS), ...(entryMerchant() ? { entry: this.auth.publicEntry(), managementMerchant, merchant: managementMerchant ?? publicMerchant() } : {}) };
     });
@@ -188,11 +189,13 @@ export class AdminAuth {
     if (!user || typeof user.openid !== 'string' || !user.openid) throw new ApiError(401, '当前微信账号已失效，请重新登录');
     if (entry) {
       requireAccountScope(user);
+      const role = userRole(user);
+      const merchantMatches = role === 'root' || (role === 'developer' ? row.merchant_id == null : Number(row.merchant_id) === Number(user.merchant_id));
       if (row.application_id != null && Number(row.application_id) !== entry.id || Number(row.auth_version ?? 0) !== Number(user.auth_version ?? 0) || row.origin && row.origin !== this.origin(ctx)
         || !row.origin && (Number((entry as any).legacyMerchantId ?? entry.id) !== 1 || Number(user.auth_version) !== 0)
-        || userRole(user) !== 'root' && Number(row.merchant_id) !== Number(user.merchant_id)) throw new ApiError(401, '账号归属或后台来源已变化，请重新扫码');
+        || !merchantMatches) throw new ApiError(401, '账号归属或后台来源已变化，请重新扫码');
     }
-    requireManager(user);
+    requireAdminConsole(user);
     const principal: RentalPrincipal = { user, appid: this.auth.appId, openid: user.openid, ...(entry ? { merchantId: (currentMerchant() ?? entry).id, authVersion: Number(user.auth_version ?? 0), identityId: Number(user.identity_id) } : {}) };
     await requireVerifiedPhone(this.db, principal);
     return { principal, row };
@@ -226,6 +229,7 @@ export class AdminAuth {
     route('POST', '/challenges/:id/consume', ctx => this.consume(ctx));
     route('GET', '/session', async ctx => {
       const { principal, row } = await this.session(ctx);
+      if (userRole(principal.user) === 'developer') return { user: publicUser(principal.user), expiresAt: iso(row.expires_ms) };
       const managementMerchant = userRole(principal.user) === 'root' ? null : await this.managementMerchant(this.db, principal.user);
       return { user: publicUser(principal.user), expiresAt: iso(row.expires_ms), ...(entryMerchant() ? { entry: this.auth.publicEntry(), managementMerchant, merchant: managementMerchant ?? publicMerchant() } : {}) };
     });

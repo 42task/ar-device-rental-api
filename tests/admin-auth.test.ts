@@ -26,12 +26,12 @@ afterEach(() => {
 async function fixture(start = 1_800_000_000_000) {
   const sqlite = new DatabaseSync(':memory:'); opened.push(sqlite);
   sqlite.exec(`CREATE TABLE ar_user(id INTEGER PRIMARY KEY,appid TEXT,openid TEXT,role TEXT,nickname TEXT,avatar TEXT,tel TEXT,unionid TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    INSERT INTO ar_user(id,appid,openid,role) VALUES(1,'${appId}','manager-openid','manager'),(2,'${appId}','ordinary-openid','user'),(3,'${appId}','other-openid','manager'),(4,'${appId}','root-openid','root'),(5,'${appId}','adminer-openid','adminer'),(6,'${appId}','peer-openid','adminer');
+    INSERT INTO ar_user(id,appid,openid,role) VALUES(1,'${appId}','manager-openid','manager'),(2,'${appId}','ordinary-openid','user'),(3,'${appId}','other-openid','manager'),(4,'${appId}','root-openid','root'),(5,'${appId}','adminer-openid','adminer'),(6,'${appId}','peer-openid','adminer'),(7,'${appId}','developer-openid','developer'),(8,'${appId}','developer-peer-openid','developer');
     CREATE UNIQUE INDEX uq_ar_user_single_root ON ar_user((CASE WHEN role='root' THEN 1 ELSE NULL END));
     CREATE TABLE ar_admin_guard(id INTEGER PRIMARY KEY); INSERT INTO ar_admin_guard VALUES(1);
     CREATE TABLE ar_role_audit(id INTEGER PRIMARY KEY,actor_user_id INTEGER,target_user_id INTEGER,previous_role TEXT,next_role TEXT,source TEXT,reason TEXT);
     CREATE TABLE ar_user_phone(user_id INTEGER PRIMARY KEY,appid TEXT,phone_e164 TEXT,country_code TEXT,verified_ms INTEGER,code_hash TEXT UNIQUE,UNIQUE(appid,phone_e164));
-    INSERT INTO ar_user_phone VALUES(1,'${appId}','+8613800138000','86',1800000000000,'${'a'.repeat(64)}'),(2,'${appId}','+8613400134000','86',1800000000000,'${'f'.repeat(64)}'),(3,'${appId}','+8613900139000','86',1800000000000,'${'b'.repeat(64)}'),(4,'${appId}','+8613700137000','86',1800000000000,'${'c'.repeat(64)}'),(5,'${appId}','+8613600136000','86',1800000000000,'${'d'.repeat(64)}'),(6,'${appId}','+8613500135000','86',1800000000000,'${'e'.repeat(64)}');
+    INSERT INTO ar_user_phone VALUES(1,'${appId}','+8613800138000','86',1800000000000,'${'a'.repeat(64)}'),(2,'${appId}','+8613400134000','86',1800000000000,'${'f'.repeat(64)}'),(3,'${appId}','+8613900139000','86',1800000000000,'${'b'.repeat(64)}'),(4,'${appId}','+8613700137000','86',1800000000000,'${'c'.repeat(64)}'),(5,'${appId}','+8613600136000','86',1800000000000,'${'d'.repeat(64)}'),(6,'${appId}','+8613500135000','86',1800000000000,'${'e'.repeat(64)}'),(7,'${appId}','+8613200132000','86',1800000000000,'${'7'.repeat(64)}'),(8,'${appId}','+8613300133000','86',1800000000000,'${'8'.repeat(64)}');
     CREATE TABLE ar_admin_login_challenge(id TEXT PRIMARY KEY,browser_hash TEXT,origin TEXT,confirmation_code TEXT,status TEXT,scanned_user_id INTEGER,created_ms INTEGER,expires_ms INTEGER,consumed_ms INTEGER,qrcode_image BLOB);
     CREATE TABLE ar_admin_session(id TEXT PRIMARY KEY,user_id INTEGER,appid TEXT,created_ms INTEGER,expires_ms INTEGER,revoked_ms INTEGER);`);
   const sql = (value: string) => value.replace(/ FOR UPDATE/g, '').replace(/CURRENT_TIMESTAMP\(3\)/g, 'CURRENT_TIMESTAMP').replace(/^(DELETE FROM .*?) LIMIT 100$/, '$1');
@@ -49,7 +49,7 @@ async function fixture(start = 1_800_000_000_000) {
   auth.webAuthenticate = admin.authenticate;
   const router = new ApiRouter(); admin.register(router); auth.registerAuth(router);
   const tokens: Record<string, string> = {};
-  for (const name of ['manager', 'ordinary', 'other', 'root', 'adminer', 'peer']) tokens[name] = (await auth.login(name)).token.accessToken;
+  for (const name of ['manager', 'ordinary', 'other', 'root', 'adminer', 'peer', 'developer', 'developer-peer']) tokens[name] = (await auth.login(name)).token.accessToken;
   const ctx = (input: { cookie?: string; token?: string; source?: string | null; body?: Row; id?: string; method?: string } = {}) => ({
     req: { method: input.method || 'POST', protocol: 'https', socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'admin.example.test', ...(input.source === null ? {} : { origin: input.source ?? origin }), ...(input.cookie ? { cookie: input.cookie } : {}), ...(input.token ? { authorization: 'Bearer ' + input.token } : {}) } },
     res: { setHeader: vi.fn(), append: vi.fn(), type: vi.fn().mockReturnThis(), end: vi.fn() }, body: input.body || {}, params: { id: input.id }, query: {},
@@ -167,7 +167,7 @@ describe('durable admin scan login', () => {
     const demoted = await f.auth.authenticateBearer(f.ctx({ token: f.tokens.manager }));
     expect(demoted.user.role).toBe('user');
     // A real privileged service refuses the existing mini-program JWT after demotion.
-    await expect(new DeviceService({ db: f.db as any }).create(demoted.user, { uuid: '00000000-0000-4000-8000-000000000101' })).rejects.toMatchObject({ status: 403 });
+    await expect(new DeviceService({ db: f.db as any }).create(demoted.user, { uuid: 'must-not-create' })).rejects.toMatchObject({ status: 403 });
     await expect(f.invoke('GET', '/session', { cookie: managerSession.cookie })).rejects.toMatchObject({ status: 403 });
     await expect(f.changeRole({ ...grant, cookie: managerSession.cookie })).rejects.toMatchObject({ status: 403 });
     await f.changeRole({ cookie: rootSession.cookie, id: '2', body: { role: 'user', reason: '撤销临时授权' } });
@@ -285,7 +285,7 @@ async function wikiFixture() {
   const f = await fixture(Date.now());
   vi.stubEnv('PUBLIC_ORIGIN', origin);
   const cookies: Record<string, string> = {};
-  for (const name of ['root', 'adminer', 'peer', 'manager']) {
+  for (const name of ['root', 'adminer', 'peer', 'manager', 'developer', 'developer-peer']) {
     const challenge = await f.create();
     await f.approve(challenge, name);
     cookies[name] = (await f.consume(challenge)).cookie;
@@ -310,6 +310,13 @@ async function wikiFixture() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,token_hash TEXT NOT NULL UNIQUE,owner_version INTEGER NOT NULL,
       created_by INTEGER NOT NULL,creator_role TEXT NOT NULL,creator_auth_version INTEGER NOT NULL,
       created_ms INTEGER NOT NULL,expires_ms INTEGER NOT NULL,revoked_ms INTEGER);
+    CREATE TABLE ar_wiki_project_owner(
+      project_id TEXT PRIMARY KEY,merchant_id INTEGER,version INTEGER NOT NULL,updated_by INTEGER,updated_ms INTEGER);
+    INSERT INTO ar_wiki_project_owner VALUES('zhengding',NULL,0,NULL,0),('yuefei',NULL,0,NULL,0);
+    CREATE TABLE ar_wiki_project_share(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,owner_version INTEGER NOT NULL,
+      created_by INTEGER NOT NULL,creator_role TEXT NOT NULL,creator_auth_version INTEGER NOT NULL,
+      created_ms INTEGER NOT NULL,expires_ms INTEGER NOT NULL,revoked_ms INTEGER);
   `);
   const wikiRoot = mkdtempSync(join(tmpdir(), 'rental-wiki-http-test-'));
   wikiRoots.push(wikiRoot);
@@ -320,12 +327,26 @@ async function wikiFixture() {
   mkdirSync(join(wikiRoot, 'media', 'assets'), { recursive: true });
   writeFileSync(join(wikiRoot, wikiFixtureImage), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
   writeFileSync(join(wikiRoot, 'media', 'unlisted.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  const projectWikiRoot = join(wikiRoot, '.projects');
+  const template = join(projectWikiRoot, 'wiki-template');
+  mkdirSync(template, { recursive: true });
+  writeFileSync(join(template, 'index.html'), '<!doctype html><title>Project Wiki template</title>');
+  writeFileSync(join(template, 'app.js'), 'window.projectWikiTemplate = true;');
+  for (const id of ['kiev-project', 'zhengding', 'yuefei']) {
+    const directory = join(projectWikiRoot, id + '-wiki');
+    mkdirSync(join(directory, 'files', 'docs'), { recursive: true });
+    mkdirSync(join(directory, 'media', 'assets'), { recursive: true });
+    writeFileSync(join(directory, 'data.js'), 'window.PROJECT = ' + JSON.stringify(id) + ';');
+    writeFileSync(join(directory, wikiFixtureFile), id + ' private project document');
+    writeFileSync(join(directory, wikiFixtureImage), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  }
   const runtime = createApplication({
     db: f.db as unknown as Database,
     client: f.client as unknown as WeChatClient,
     auth: f.auth,
     merchants: false,
     wikiRoot,
+    projectWikiRoot,
   });
   return { db: f.db, cookies, tokens: f.tokens, http: request(runtime.app) };
 }
@@ -386,6 +407,41 @@ describe('rental Wiki HTTP authorization', () => {
     await http.post(wikiAuthPath + '/logout').set('Cookie', cookies.root)
       .set('Origin', origin).send({}).expect(200);
     await http.get(wikiPath).set('Cookie', cookies.root).expect(401);
+  });
+
+  it('allows global developer Wiki reads without a merchant and denies rentals over both credentials', async () => {
+    const { http, cookies, tokens, db } = await wikiFixture();
+    const accessPath = wikiAuthPath + '/wiki-access';
+    const linksPath = wikiAuthPath + '/wiki-links';
+    await http.get(wikiAuthPath + '/session').set('Cookie', cookies.developer).expect(200)
+      .expect(({ body }) => expect(body.user).toMatchObject({ role: 'developer', merchantId: null }));
+    await http.get(accessPath).set('Cookie', cookies.developer).expect(200)
+      .expect(({ body }) => expect(body).toEqual({ canRead: true }));
+    await http.get(wikiPath).set('Cookie', cookies.developer).expect(200).expect(/Wiki HTTP fixture/);
+    await http.get(wikiPath + wikiFixtureFile).set('Cookie', cookies.developer).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies.adminer).expect(403);
+    await http.put(accessPath).set('Cookie', cookies.root).set('Origin', origin).send({ merchantId: 11 }).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies['developer-peer']).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies.adminer).expect(200);
+    await http.get(wikiPath).set('Authorization', 'Bearer ' + tokens.developer).expect(401);
+    await http.put(accessPath).set('Cookie', cookies.developer).set('Origin', origin).send({ merchantId: 22 }).expect(403);
+    await http.get(linksPath).set('Cookie', cookies.developer).expect(403);
+    await http.post(linksPath).set('Cookie', cookies.developer).set('Origin', origin).send({}).expect(403);
+    await http.delete(linksPath + '/1').set('Cookie', cookies.developer).set('Origin', origin).expect(403);
+    for (const route of ['/api/v2/rental/admin/overview', '/api/v2/rental/admin/devices', '/api/v2/rentals', '/api/v2/rentals/1']) {
+      await http.get(route).set('Cookie', cookies.developer).expect(403);
+      await http.get(route).set('Authorization', 'Bearer ' + tokens.developer).expect(403);
+    }
+    await http.post('/api/v2/rentals').set('Cookie', cookies.developer).set('Origin', origin).send({}).expect(403);
+    await http.put(accessPath).set('Cookie', cookies.root).set('Origin', origin).send({ merchantId: 22 }).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies.adminer).expect(403);
+    await http.get(wikiPath).set('Cookie', cookies.peer).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies.developer).expect(200);
+    await db.execute("UPDATE ar_merchant SET status='paused' WHERE id=22");
+    await http.get(wikiPath).set('Cookie', cookies.peer).expect(403);
+    await http.get(wikiPath).set('Cookie', cookies.developer).expect(200);
+    await db.execute("UPDATE ar_user SET role='user' WHERE id=7");
+    await http.get(wikiPath).set('Cookie', cookies.developer).expect(403);
   });
 
   it('serves read-only guest pages and previews across expiry, revocation and merchant changes', async () => {
@@ -459,5 +515,95 @@ describe('rental Wiki HTTP authorization', () => {
     await setOwner(11);
     await http.get(reassigned.urlPath).expect(404);
     await http.get(newOwner.urlPath).expect(404);
+  });
+});
+
+
+describe('project Wiki HTTP authorization', () => {
+  const projectsPath = wikiAuthPath + '/wiki-projects';
+  const privateProject = (id: string) => '/api/v2/rental/admin/wiki-projects/' + id + '/';
+  const accessPath = (id: string) => projectsPath + '/' + id + '/access';
+  const linksPath = (id: string) => projectsPath + '/' + id + '/links';
+
+  it('lists only authorized projects and verifies direct assets independently of the menu', async () => {
+    const { http, cookies, tokens, db } = await wikiFixture();
+    const list = async (role: string) => (await http.get(projectsPath).set('Cookie', cookies[role]).expect(200)).body.items;
+    const assign = async (id: string, merchantId: number | null) => http.put(accessPath(id))
+      .set('Cookie', cookies.root).set('Origin', origin).send({ merchantId }).expect(200);
+    await http.get(projectsPath).expect(401);
+    await http.get(projectsPath).set('Cookie', cookies.manager).expect(403);
+    await http.get(projectsPath).set('Authorization', 'Bearer ' + tokens.developer).expect(401);
+    await http.get(privateProject('unknown')).set('Cookie', cookies.developer).expect(404);
+    expect(await list('adminer')).toEqual([]);
+    expect(await list('peer')).toEqual([]);
+    const globalProjects = await list('developer');
+    expect(globalProjects.map((project: Row) => project.id)).toEqual(['kiev', 'zhengding', 'yuefei']);
+    expect(await list('root')).toEqual(globalProjects);
+
+    await assign('kiev', 11);
+    await assign('zhengding', 22);
+    expect((await list('adminer')).map((project: Row) => project.id)).toEqual(['kiev']);
+    expect((await list('peer')).map((project: Row) => project.id)).toEqual(['zhengding']);
+    for (const project of globalProjects) {
+      const path = privateProject(project.id);
+      await http.get(path).set('Cookie', cookies.developer).expect(200).expect(/Project Wiki template/);
+      await http.get(path + 'data.js').set('Cookie', cookies.developer).expect('Cache-Control', /no-store/).expect(200)
+        .expect(new RegExp(project.id));
+      await http.get(accessPath(project.id)).set('Cookie', cookies.developer).expect(200, { canRead: true });
+      await http.post(linksPath(project.id)).set('Cookie', cookies.developer).set('Origin', origin).send({}).expect(403);
+      await http.get(path).expect(401);
+    }
+    await http.get(wikiPath).set('Cookie', cookies.adminer).expect(200).expect(/Wiki HTTP fixture/);
+    for (const hiddenDir of ['.projects', '%2eprojects']) {
+      await http.get(wikiPath + hiddenDir + '/zhengding-wiki/' + wikiFixtureFile)
+        .set('Cookie', cookies.adminer).expect(404);
+    }
+    await http.get(privateProject('zhengding') + wikiFixtureImage).set('Cookie', cookies.adminer).set('X-Merchant-Id', '22').expect(403);
+    await http.head(privateProject('zhengding') + wikiFixtureFile).set('Cookie', cookies.peer).expect(200);
+    await http.get(privateProject('yuefei') + 'data.js').set('Cookie', cookies.peer).expect(403);
+    await http.put(accessPath('yuefei')).set('Cookie', cookies.peer).set('Origin', origin).send({ merchantId: 22 }).expect(403);
+    await db.execute("UPDATE ar_merchant SET status='paused' WHERE id=22");
+    expect(await list('peer')).toEqual([]);
+    expect(await list('developer')).toEqual(globalProjects);
+    await http.get(privateProject('zhengding') + 'data.js').set('Cookie', cookies.peer).expect(403);
+  });
+
+  it('scopes share links to one project and allows templates and previews with no original downloads', async () => {
+    const { http, cookies, db } = await wikiFixture();
+    const assign = (id: string, merchantId: number) => http.put(accessPath(id))
+      .set('Cookie', cookies.root).set('Origin', origin).send({ merchantId }).expect(200);
+    const share = async (project: string, role: string) => (await http.post(linksPath(project))
+      .set('Cookie', cookies[role]).set('Origin', origin).send({}).expect(200)).body;
+    await assign('zhengding', 11);
+    await assign('yuefei', 22);
+    const zhengding = await share('zhengding', 'adminer');
+    const yuefei = await share('yuefei', 'peer');
+    const kiev = await share('kiev', 'root');
+    expect(zhengding.urlPath).toMatch(/^\/api\/v2\/rental\/wiki-share\/zhengding\/[a-f0-9]{64}\/$/);
+    expect(yuefei.urlPath).toMatch(/^\/api\/v2\/rental\/wiki-share\/yuefei\/[a-f0-9]{64}\/$/);
+    expect(kiev.urlPath).toMatch(/^\/api\/v2\/rental\/wiki-share\/[a-f0-9]{64}\/$/);
+    await http.get(kiev.urlPath).expect(200).expect(/Wiki HTTP fixture/);
+    await http.get(zhengding.urlPath).expect('Cache-Control', /no-store/).expect(200).expect(/Project Wiki template/);
+    await http.get(zhengding.urlPath + 'app.js').expect(200).expect(/projectWikiTemplate/);
+    await http.get(zhengding.urlPath + 'data.js').expect(200).expect(/zhengding/);
+    await http.get(zhengding.urlPath + wikiFixtureImage).expect('Content-Type', /image\/jpeg/).expect(200);
+    await http.head(zhengding.urlPath + wikiFixtureImage).expect(200);
+    await http.get(zhengding.urlPath + wikiFixtureFile).set('Cookie', cookies.root).expect(404);
+    await http.head(zhengding.urlPath + wikiFixtureFile).set('Range', 'bytes=0-3').expect(404);
+    await http.get(zhengding.urlPath.replace('/zhengding/', '/yuefei/') + 'data.js').expect(404);
+    await http.get(zhengding.urlPath.replace('/zhengding/', '/') + 'data.js').expect(404);
+    await http.get('/api/v2/rental/wiki-share/zhengding/').expect(404);
+    await http.post(zhengding.urlPath).send({}).expect(404);
+    await http.get(linksPath('yuefei')).set('Cookie', cookies.adminer).expect(403);
+    const list = await http.get(linksPath('yuefei')).set('Cookie', cookies.root).expect(200);
+    expect(list.body.items.map((link: Row) => link.id)).toEqual([yuefei.id]);
+    await http.delete(linksPath('yuefei') + '/' + zhengding.id).set('Cookie', cookies.root).set('Origin', origin).expect(200);
+    await http.get(zhengding.urlPath + 'data.js').expect(200);
+    await assign('zhengding', 22);
+    await http.get(zhengding.urlPath).expect(404);
+    await http.get(yuefei.urlPath + 'data.js').expect(200).expect(/yuefei/);
+    await db.execute('UPDATE ar_wiki_project_share SET expires_ms=? WHERE id=?', [Date.now() - 1, yuefei.id]);
+    await http.get(yuefei.urlPath + wikiFixtureImage).expect(404);
+    await http.get(kiev.urlPath).expect(200);
   });
 });

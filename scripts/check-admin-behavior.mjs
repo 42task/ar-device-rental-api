@@ -12,6 +12,7 @@ assert.match(source, /\nboot\(\);\s*$/);
 // browser dependencies or network access. Only this isolated DOM fixture is fake.
 class Element {
   constructor(tag, text = '') { this.tagName = tag.toUpperCase(); this.className = ''; this.children = []; this.dataset = {}; this.attributes = {}; this.listeners = new Map(); this.value = ''; this.checked = false; this.disabled = false; this.ownText = text; }
+  get parentElement() { return this.parent ?? null; }
   get textContent() { return this.ownText + this.children.map(child => child.textContent).join(''); }
   set textContent(text) { this.ownText = String(text); this.children = []; }
   append(...nodes) { for (const value of nodes) { const node = typeof value === 'string' ? new Element('#text', value) : value; node.parent = this; this.children.push(node); } }
@@ -57,7 +58,7 @@ function fixture(role = 'root') {
   const location = new URL('https://admin.example.test/admin/#overview');
   const history = { state: null, replaceState(state, _title, href) { this.state = state; location.href = href; } };
   const window = { addEventListener: (type, handler) => windowEvents.set(type, handler), printCalls: 0, print() { this.printCalls++; } };
-  const context = vm.createContext({ document, window, location, history, URL, URLSearchParams, setTimeout: () => 0, clearTimeout() {}, fetch: async (path, options = {}) => { fetches.push({ path, ...options }); if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) }; if (path.endsWith('/auth/wiki-access')) return { ok: true, json: async () => ({ canRead: false }) }; calls.push({ path, ...options }); return { ok: true, json: async () => replies.length ? replies.shift() : path.startsWith('/api/v2/rental/admin/venues') ? { items: [{ id: 11, name: 'Synthetic venue', status: 'active', useFeeCents: 2000, depositCents: 10000, version: 3 }] } : ({ id: 11, role: JSON.parse(options.body || '{}').role }) }; }, pageLoads: 0 });
+  const context = vm.createContext({ document, window, location, history, URL, URLSearchParams, setTimeout: () => 0, clearTimeout() {}, fetch: async (path, options = {}) => { fetches.push({ path, ...options }); if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) }; if (path.endsWith('/auth/wiki-projects')) return { ok: true, json: async () => ({ items: [] }) }; calls.push({ path, ...options }); return { ok: true, json: async () => replies.length ? replies.shift() : path.startsWith('/api/v2/rental/admin/venues') ? { items: [{ id: 11, name: 'Synthetic venue', status: 'active', useFeeCents: 2000, depositCents: 10000, version: 3 }] } : ({ id: 11, role: JSON.parse(options.body || '{}').role }) }; }, pageLoads: 0 });
   vm.runInContext(source.replace(/\nboot\(\);\s*$/, '') + '\nconst originalLoadPage = loadPage; loadPage = () => { pageLoads++; }; globalThis.spec = { loadPage: originalLoadPage, useRealPages: () => { loadPage = originalLoadPage; }, heading, renderMerchants, renderMerchantContext, selectManagementMerchant, openMerchantVenues, refreshMerchants, managementMerchantId, managementMerchant, renderBranding, checkedBranding, venueAppearanceDialog, canManageBranding, canOpenPage, setPage: page => { state.page = page; }, api, merchantDialog, transferDialog, createDeviceDialog, configureDialog, venueDialog, renderVenues, renderToolbar, canManageVenues, canUseAdmin, canManageUsers, assignableRoles, roleLabel, completeLogin, boot, shell, deviceRow, deviceQrDialog, userRow, roleDialog, setContext: (merchant, merchants = []) => { state.merchantGeneration++; state.merchant = merchant; state.merchantId = merchant?.id || null; state.merchants = merchants; }, setUser: value => { state.user = value; }, advanceLogin: () => { state.loginGeneration++; }, getUser: () => state.user, getPage: () => state.page, getUserScope: () => state.filters.users.scope };', context);
   context.spec.setUser({ id: 10, role });
   return { context, spec: context.spec, document, app, calls, fetches, replies, windowEvents };
@@ -1737,30 +1738,41 @@ for (const change of ['merchant', 'role']) { const f = await appearanceFixture('
 for (const corrupt of [response => { response.venue.id = 12; }, response => { response.venue.merchantId = 3; }]) { const reply = appearanceReply(); corrupt(reply); const f = await appearanceFixture('root', reply); assert.match(f.form.textContent, /景点样式响应无效/); assert.equal(f.form.querySelector('input'), null); }
 console.log('Venue appearance scope, default styling, safe independent hero uploads, conflicts and delayed-response isolation verified.');
 
+const wikiProjectsPath = '/api/v2/rental/admin/auth/wiki-projects';
+const wikiProjects = [
+  { id: 'kiev', title: '基辅号 AR', subtitle: '团队资料' },
+  { id: 'zhengding', title: '正定南门 AR', subtitle: '团队资料' },
+  { id: 'yuefei', title: '汤阴岳飞庙 AR', subtitle: '团队资料' },
+];
+const wikiDetail = id => '/api/v2/rental/admin/wiki-projects/' + id + '/';
+const wikiResponse = body => ({ ok: true, json: async () => body });
+const catalogIds = f => f.app.querySelectorAll('.wiki-projects a').map(link => link.dataset.projectId);
+
 // The fixed Wiki assignment is independent of the currently selected operational merchant.
 {
   const f = fixture('root');
   const unrelated = { id: 77, name: 'Operational merchant' };
   f.spec.setContext(unrelated, [unrelated]);
-  f.context.location.hash = '#wiki';
+  f.context.location.hash = '#wiki/zhengding';
   f.spec.shell(true);
   assert.equal(f.spec.canOpenPage('wiki'), true);
   const settings = { canRead: true, merchantId: 2, merchants: [{ id: 2, name: 'Assigned', status: 'paused' }, { id: 9, name: 'Eligible', status: 'active' }, { id: 6, name: 'Paused', status: 'paused' }] };
-  const linkPath = '/api/v2/rental/wiki-share/' + 'a'.repeat(64) + '/';
+  const linkPath = '/api/v2/rental/wiki-share/zhengding/' + 'a'.repeat(64) + '/';
   const expiresAt = '2027-01-02T00:00:00.000Z';
   const paths = f.calls;
   let currentLink = false, rejectRevocation = true;
   f.context.fetch = async (path, opts = {}) => {
     paths.push({ path, ...opts });
-    if (path.endsWith('/wiki-access')) {
+    if (path === wikiProjectsPath) return wikiResponse({ items: wikiProjects });
+    if (path === wikiProjectsPath + '/zhengding/access') {
       if (opts.method === 'PUT') settings.merchantId = JSON.parse(opts.body).merchantId;
       return { ok: true, json: async () => settings };
     }
-    if (path.endsWith('/wiki-links') && opts.method === 'POST') {
+    if (path === wikiProjectsPath + '/zhengding/links' && opts.method === 'POST') {
       currentLink = true;
       return { ok: true, json: async () => ({ id: 19, urlPath: linkPath, expiresAt }) };
     }
-    if (path.endsWith('/wiki-links/19') && opts.method === 'DELETE') {
+    if (path === wikiProjectsPath + '/zhengding/links/19' && opts.method === 'DELETE') {
       if (rejectRevocation) return { ok: false, status: 500, json: async () => ({ message: 'Synthetic revoke failure' }) };
       currentLink = false;
       return { ok: true, json: async () => ({ success: true }) };
@@ -1769,7 +1781,7 @@ console.log('Venue appearance scope, default styling, safe independent hero uplo
   };
   f.spec.useRealPages();
   await f.spec.loadPage();
-  assert.equal(f.app.querySelector('iframe').getAttribute('src'), '/api/v2/rental/admin/wiki/');
+  assert.equal(f.app.querySelector('iframe').getAttribute('src'), wikiDetail('zhengding'));
   assert.equal(f.app.querySelector('iframe').getAttribute('referrerpolicy'), 'no-referrer');
   const select = f.app.querySelector('.wiki-form').querySelector('select');
   assert.equal(select.value, '2');
@@ -1806,32 +1818,171 @@ console.log('Venue appearance scope, default styling, safe independent hero uplo
   await revoke.emit('click');
   assert.equal(currentLink, false);
   assert.equal(created.querySelector('input'), null);
-  assert.equal(paths.some(call => call.path.endsWith('/wiki-links/19') && call.method === 'DELETE'), true);
+  assert.equal(paths.some(call => call.path === wikiProjectsPath + '/zhengding/links/19' && call.method === 'DELETE'), true);
 }
 for (const [role, serverAccess] of [['manager', true], ['adminer', false], ['adminer', true]]) {
   const f = fixture(role);
   const merchant = { id: 2, name: 'Synthetic' };
+  let projects = serverAccess ? [wikiProjects[0], wikiProjects[2]] : [];
   f.context.location.hash = '#wiki';
   f.context.fetch = async (path, opts = {}) => {
     f.calls.push({ path, ...opts });
-    if (path.endsWith('/auth/wiki-access')) return { ok: true, json: async () => ({ canRead: serverAccess }) };
-    return { ok: true, json: async () => ({ items: [] }) };
+    if (path === wikiProjectsPath) return wikiResponse({ items: projects });
+    if (path === wikiProjectsPath + '/kiev/access') return wikiResponse({ canRead: true });
+    return wikiResponse({ items: [] });
   };
   await f.spec.completeLogin({ user: { id: 12, role, merchantId: 2 }, managementMerchant: merchant }, () => true);
   const expected = role === 'adminer' && serverAccess;
   assert.equal(f.spec.canOpenPage('wiki'), expected);
   assert.equal(f.app.querySelector('#wiki-nav')?.hidden === false, expected);
-  assert.equal(f.calls.some(call => call.path.endsWith('/auth/wiki-access')), role === 'adminer');
+  assert.equal(f.calls.some(call => call.path === wikiProjectsPath), role === 'adminer');
   if (expected) {
     f.spec.useRealPages();
     await f.spec.loadPage();
-    assert.ok(f.app.querySelector('iframe'));
+    assert.deepEqual(catalogIds(f), ['kiev', 'yuefei']);
+    assert.equal(f.app.querySelector('iframe'), null);
+    f.context.location.hash = '#wiki/zhengding';
+    await f.windowEvents.get('hashchange')();
+    assert.equal(f.context.location.hash, '#wiki');
+    assert.equal(f.app.querySelector('iframe'), null);
+    f.context.location.hash = '#wiki/kiev';
+    await f.windowEvents.get('hashchange')();
+    assert.equal(f.app.querySelector('iframe')?.getAttribute('src'), wikiDetail('kiev'));
     assert.equal(f.app.querySelector('.wiki-form'), null);
-    f.context.fetch = async () => ({ ok: true, json: async () => ({ canRead: false }) });
+    projects = [wikiProjects[2]];
     await f.windowEvents.get('focus')();
     assert.equal(f.app.querySelector('iframe'), null);
+    assert.equal(f.app.querySelector('#wiki-nav').hidden, false);
+    assert.deepEqual(catalogIds(f), ['yuefei']);
+    assert.equal(f.context.location.hash, '#wiki');
+    projects = [];
+    await f.windowEvents.get('focus')();
     assert.equal(f.app.querySelector('#wiki-nav').hidden, true);
     assert.equal(f.context.location.hash, '#overview');
   } else assert.equal(f.app.querySelector('iframe'), null);
 }
-console.log('Wiki tenant assignment, authorization, revocation and safe share-link controls verified.');
+console.log('Project Wiki catalog, independent merchant assignment, access revocation and safe share links verified.');
+
+// Global developer grant and revoke do not depend on a rental merchant.
+for (const [currentRole, nextRole, profile] of [
+  ['user', 'developer', 'no active merchant'],
+  ['manager', 'developer', 'unrelated selected merchant'],
+  ['developer', 'user', 'no active merchant'],
+]) {
+  const f = fixture('root');
+  if (profile === 'unrelated selected merchant') roleMerchantContext(f);
+  const user = { id: 11, role: currentRole, merchantId: currentRole === 'manager' ? 7 : null, allowedRoles: ['user', 'manager', 'adminer', 'developer'] };
+  f.spec.roleDialog(user);
+  const c = controls(f), merchant = merchantField(c.form, '所属商户');
+  assert.equal(c.select.children.find(option => option.value === 'developer')?.textContent, '开发者');
+  await selectRole(c, nextRole);
+  assert.equal(merchant.disabled, true);
+  assert.equal(merchant.required, false);
+  assert.equal(merchant.parentElement.hidden, true);
+  assert.equal(c.submit.disabled, false);
+  await c.form.emit('submit');
+  assert.equal(f.calls[0].path, '/api/v2/rental/admin/users/11/role');
+  assert.equal(f.calls[0].method, 'PUT');
+  assert.equal(f.calls[0].headers['X-Merchant-Id'], undefined);
+  assert.deepEqual(JSON.parse(f.calls[0].body), { role: nextRole, reason: 'Synthetic role-change test' });
+  assert.match(f.spec.userRow({ ...user, role: 'developer', merchantId: null }).textContent, /开发者/);
+  for (const actorRole of ['adminer', 'manager', 'developer']) {
+    assert.equal(Array.from(f.spec.assignableRoles({ id: 9, role: actorRole }, { ...user, role: 'user' })).includes('developer'), false);
+    assert.deepEqual(Array.from(f.spec.assignableRoles({ id: 9, role: actorRole }, { ...user, role: 'developer' })), []);
+  }
+}
+
+// Returning a developer to rental privileges requires a destination merchant.
+for (const role of ['manager', 'adminer']) {
+  const f = fixture('root'), { second } = roleMerchantContext(f);
+  f.spec.roleDialog({ id: 11, role: 'developer', merchantId: null });
+  const c = controls(f), merchant = merchantField(c.form, '所属商户');
+  assert.equal(merchant.parentElement.hidden, true);
+  merchant.value = '';
+  await selectRole(c, role);
+  assert.equal(merchant.disabled, false);
+  assert.equal(merchant.required, true);
+  assert.equal(merchant.parentElement.hidden, false);
+  assert.equal(c.submit.disabled, true);
+  merchant.value = String(second.id);
+  await merchant.emit('change');
+  assert.equal(c.checked.checked, false);
+  c.checked.checked = true;
+  await c.checked.emit('change');
+  await c.form.emit('submit');
+  assert.equal(f.calls[0].path, '/api/v2/rental/admin/users/11/merchant');
+  assert.equal(f.calls[0].method, 'POST');
+  assert.deepEqual(JSON.parse(f.calls[0].body), { role, reason: 'Synthetic role-change test', merchantId: second.id });
+}
+
+// QR login and session restore use the Wiki-only shell for developer.
+for (const entryPoint of ['login', 'session']) {
+  const f = fixture('developer');
+  const session = { user: { id: 12, role: 'developer', merchantId: null }, managementMerchant: null };
+  const routes = ['overview', 'orders', 'devices', 'users', 'merchants', 'venues', 'renters', 'rental-events', 'branding', 'unknown'];
+  let allowed = entryPoint === 'login';
+  f.context.location.href = 'https://admin.example.test/admin/?merchantId=99#orders';
+  f.context.fetch = async (path, opts = {}) => {
+    f.calls.push({ path, ...opts });
+    const response = json => ({ ok: true, json: async () => json });
+    if (path === '/admin/version.json') return response(null);
+    if (path.endsWith('/rental/capabilities')) return response({ currentClientProtocol: 2, minClientProtocol: 2 });
+    if (path.endsWith('/auth/session')) return response(session);
+    assert.equal(path, wikiProjectsPath);
+    assert.equal(opts.method, undefined);
+    assert.equal(opts.headers['X-Merchant-Id'], undefined);
+    return response({ items: allowed ? wikiProjects : [] });
+  };
+  if (entryPoint === 'login') await f.spec.completeLogin(session, () => true);
+  else await f.spec.boot();
+  f.spec.useRealPages();
+  await f.spec.loadPage();
+  assert.equal(f.spec.getPage(), 'wiki');
+  assert.equal(f.context.location.hash, '#wiki');
+  assert.equal(f.context.location.search, '');
+  assert.equal(f.spec.managementMerchantId(), null);
+  assert.equal(f.spec.canUseAdmin('developer'), false);
+  assert.equal(f.spec.canManageUsers('developer'), false);
+  assert.equal(f.spec.canManageVenues('developer'), false);
+  assert.equal(f.spec.canManageBranding('developer'), false);
+  assert.equal(f.app.querySelector('#merchant-context'), null);
+  assert.deepEqual(f.app.querySelectorAll('.nav a').map(link => link.dataset.page), ['wiki']);
+  assert.equal(f.app.querySelector('#wiki-nav').hidden, !allowed);
+  assert.equal(f.app.querySelector('iframe'), null);
+  assert.deepEqual(catalogIds(f), allowed ? ['kiev', 'zhengding', 'yuefei'] : []);
+  assert.equal(f.app.querySelector('.wiki-form'), null);
+  assert.doesNotMatch(f.app.textContent, /只读分享|创建 24 小时只读链接|商户管理|运营总览/);
+  if (!allowed) assert.match(f.app.textContent, /暂无 Wiki 访问权限/);
+  for (const route of routes) {
+    assert.equal(f.spec.canOpenPage(route), false);
+    f.context.location.hash = '#' + route;
+    await f.windowEvents.get('hashchange')();
+    assert.equal(f.context.location.hash, '#wiki');
+    assert.equal(f.spec.getPage(), 'wiki');
+  }
+  if (allowed) {
+    for (const project of wikiProjects) {
+      f.context.location.hash = '#wiki/' + project.id;
+      await f.windowEvents.get('hashchange')();
+      assert.equal(f.app.querySelector('iframe')?.getAttribute('src'), wikiDetail(project.id));
+      assert.equal(f.app.querySelector('.wiki-back')?.href, '#wiki');
+      assert.equal(f.app.querySelector('.wiki-project-settings'), null);
+    }
+    f.context.location.hash = '#orders';
+    await f.windowEvents.get('hashchange')();
+    assert.equal(f.context.location.hash, '#wiki');
+    assert.equal(f.app.querySelector('iframe'), null);
+  }
+  allowed = !allowed;
+  await f.windowEvents.get('focus')();
+  assert.equal(f.app.querySelector('#wiki-nav').hidden, !allowed);
+  assert.equal(f.app.querySelector('iframe'), null);
+  assert.deepEqual(catalogIds(f), allowed ? ['kiev', 'zhengding', 'yuefei'] : []);
+  if (!allowed) assert.match(f.app.textContent, /暂无 Wiki 访问权限/);
+  assert.equal(f.context.location.hash, '#wiki');
+  assert.equal(f.spec.getPage(), 'wiki');
+  assert.equal(f.calls.some(call => ![
+    '/admin/version.json', '/api/v2/rental/capabilities', '/api/v2/rental/admin/auth/session', wikiProjectsPath,
+  ].includes(call.path)), false);
+}
+console.log('Global developer grants, Wiki-only routing, permission refresh and share isolation verified.');

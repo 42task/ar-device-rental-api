@@ -31,9 +31,9 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL admin challenge
       const client = { config: { appId }, codeSession: async (code: string) => ({ openid: 'synthetic-admin-' + code }), unlimitedCode: async () => { providerCalls++; return image; } };
       const merchant: MerchantRuntime = { id: 1, code: 'default', name: 'Synthetic admin merchant', status: 'active', appId, origin, configId: 1, client: client as any };
       const scoped = <T>(operation: () => Promise<T>) => runWithMerchant(merchant, operation);
-      const context = (input: { id?: string; cookie?: string; token?: string; body?: Row; method?: string } = {}) => ({
+      const context = (input: { id?: string; cookie?: string; token?: string; body?: Row; method?: string; query?: Row } = {}) => ({
         req: { method: input.method || 'POST', protocol: 'https', socket: { remoteAddress: '127.0.0.1' }, headers: { origin, host: 'admin.integration.test', ...(input.cookie ? { cookie: input.cookie } : {}), ...(input.token ? { authorization: 'Bearer ' + input.token } : {}) } },
-        res: { setHeader: vi.fn(), append: vi.fn(), type: vi.fn().mockReturnThis(), end: vi.fn() }, params: { id: input.id }, body: input.body || {}, query: {},
+        res: { setHeader: vi.fn(), append: vi.fn(), type: vi.fn().mockReturnThis(), end: vi.fn() }, params: { id: input.id }, body: input.body || {}, query: input.query || {},
       } as any);
       const nodes = [0, 1].map(() => {
         const auth = new RentalAuth(db!, client as any, { jwtSecret: 'synthetic-admin-integration-signing-key-32-bytes' });
@@ -99,6 +99,7 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL admin challenge
       expect((await nodes[1].auth.authenticateBearer(context({ token: userToken }))).user.role).toBe('manager');
       for (const [id, role] of [['4', 'user'], ['5', 'manager'], ['3', 'user'], ['2', 'adminer']]) await expect(nodes[1].changeRole({ cookie: adminSessionCookie, id, body: { role } })).rejects.toMatchObject({ status: 403 });
       await expect(nodes[0].changeRole({ cookie: adminSessionCookie, id: '2', body: { role: 'root' } })).rejects.toMatchObject({ status: 422 });
+      await expect(nodes[0].changeRole({ cookie: adminSessionCookie, id: '2', body: { role: 'developer' } })).rejects.toMatchObject({ status: 403 });
       await nodes[0].changeRole({ cookie: adminSessionCookie, id: '2', body: { role: 'user' } });
       // An adminer can grant their role to an ordinary user after verifying the phone.
       // Root can then demote an existing adminer, invalidating their old credentials.
@@ -110,6 +111,32 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL admin challenge
       await expect(nodes[0].users({ cookie: adminSessionCookie })).rejects.toMatchObject({ status: 401 });
       await expect(nodes[1].changeRole({ token: adminToken, id: '1', body: { role: 'user' } })).rejects.toMatchObject({ status: 401 });
       expect(Number((await db.one("SELECT COUNT(*) AS total FROM ar_user WHERE role='root'"))!.total)).toBe(1);
+
+      await expect(nodes[0].changeRole({ token: tokens[1], id: '2', body: { role: 'developer', reason: 'Synthetic global Wiki assignment' } })).resolves.toMatchObject({ role: 'developer' });
+      expect(await db.one('SELECT role,merchant_id FROM ar_user WHERE id=2')).toEqual({ role: 'developer', merchant_id: null });
+      expect(await db.one("SELECT role FROM ar_merchant_membership WHERE user_id=2 AND status='active'")).toBeNull();
+      const platformUsers = await nodes[0].users({ token: tokens[1], query: { scope: 'platform' } });
+      expect(platformUsers.items).toEqual(expect.arrayContaining([expect.objectContaining({ id: 2, role: 'developer', merchantId: null })]));
+      const developerLogin = await nodes[0].auth.login('2');
+      expect(developerLogin.user).toMatchObject({ role: 'developer', merchantId: null });
+      expect(developerLogin.merchant).toBeUndefined();
+      expect(developerLogin.managementMerchant).toBeUndefined();
+      const developerToken = developerLogin.token.accessToken;
+      const developerBrowser = context(), developerChallenge = await nodes[0].route('POST', '/challenges')(developerBrowser) as Row;
+      const developerBrowserCookie = developerBrowser.res.append.mock.calls[0][1].split(';')[0];
+      await nodes[1].call('POST', '/challenges/:id/scan', { id: developerChallenge.id, token: developerToken });
+      await nodes[1].call('POST', '/challenges/:id/confirm', { id: developerChallenge.id, token: developerToken, body: { approved: true } });
+      const consumeDeveloper = context({ id: developerChallenge.id, cookie: developerBrowserCookie });
+      expect(await nodes[0].route('POST', '/challenges/:id/consume')(consumeDeveloper)).toMatchObject({ user: { id: 2, role: 'developer' } });
+      const developerSession = consumeDeveloper.res.append.mock.calls[0][1].split(';')[0];
+      const developerView = await nodes[1].call('GET', '/session', { cookie: developerSession });
+      expect(developerView.user).toMatchObject({ role: 'developer', merchantId: null });
+      expect(await db.one('SELECT merchant_id FROM ar_admin_session WHERE user_id=2 AND revoked_ms IS NULL')).toEqual({ merchant_id: null });
+      expect(developerView.merchant).toBeUndefined();
+      await expect(scoped(() => nodes[1].auth.authenticate(context({ token: developerToken, method: 'GET' })))).rejects.toMatchObject({ status: 403 });
+      await expect(scoped(() => nodes[1].auth.authenticate(context({ cookie: developerSession, method: 'GET' })))).rejects.toMatchObject({ status: 403 });
+      await nodes[0].changeRole({ token: tokens[1], id: '2', body: { role: 'user' } });
+      await expect(nodes[1].call('GET', '/session', { cookie: developerSession })).rejects.toMatchObject({ status: 401 });
 
       await db.execute("UPDATE ar_user SET role='user',auth_version=auth_version+1 WHERE id=?", [session.user.id]);
       await db.execute("UPDATE ar_merchant_membership SET status='revoked',authorization_version=authorization_version+1 WHERE user_id=?", [session.user.id]);

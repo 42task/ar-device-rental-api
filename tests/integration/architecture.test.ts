@@ -30,9 +30,13 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       await migrate(db); await migrate(db);
       expect((await db.one('SELECT version FROM ar_schema_meta'))!.version).toBe(SCHEMA_VERSION);
       const journal = await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration ORDER BY version');
-      expect(journal.map(row => row.version)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
+      expect(journal.map(row => row.version)).toEqual([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
       expect(await db.one('SELECT id,merchant_id,version FROM ar_wiki_owner')).toEqual({ id: 1, merchant_id: null, version: 0 });
       expect(await db.query('SELECT id FROM ar_wiki_share')).toEqual([]);
+      expect(await db.query('SELECT project_id,merchant_id,version FROM ar_wiki_project_owner ORDER BY project_id')).toEqual([
+        { project_id: 'yuefei', merchant_id: null, version: 0 }, { project_id: 'zhengding', merchant_id: null, version: 0 },
+      ]);
+      expect(await db.query('SELECT id FROM ar_wiki_project_share')).toEqual([]);
       expect(await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'")).toBeNull();
       expect(await db.one("SHOW COLUMNS FROM ar_rental_config WHERE Field='use_fee_cents'")).toBeNull();
       const appId = 'wx03dbf50c15cac06f';
@@ -124,6 +128,21 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('independent application id
       expect(await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration ORDER BY version')).toEqual(journal);
 
       expect((await db.one('SELECT total_cents,mch_id,payment_config_id FROM ar_rental_order WHERE id=?', [stored.id]))!).toMatchObject({ total_cents: 10000, mch_id: '2000000001', payment_config_id: configId });
+
+      // Simulate an interrupted schema-28 upgrade without rewriting any live Kiev owner or share rows.
+      await db.execute('UPDATE ar_wiki_owner SET merchant_id=1,version=3 WHERE id=1');
+      await db.execute('INSERT INTO ar_wiki_share (token_hash,owner_version,created_by,creator_role,creator_auth_version,created_ms,expires_ms) VALUES (?,?,?,?,?,?,?)',
+        ['0'.repeat(64), 3, root.user.id, 'root', 0, 1000, 2000]);
+      const legacyShare = await db.one('SELECT * FROM ar_wiki_share WHERE token_hash=?', ['0'.repeat(64)]);
+      await db.execute('DROP TABLE ar_wiki_project_share');
+      await db.execute('DELETE FROM ar_schema_migration WHERE version=28');
+      await db.execute('UPDATE ar_schema_meta SET version=27');
+      await migrate(db);
+      expect(await db.one('SELECT id,merchant_id,version FROM ar_wiki_owner')).toEqual({ id: 1, merchant_id: 1, version: 3 });
+      expect(await db.one('SELECT * FROM ar_wiki_share WHERE token_hash=?', ['0'.repeat(64)])).toEqual(legacyShare);
+      expect((await db.query('SELECT version,checksum,applied_ms FROM ar_schema_migration WHERE version<28 ORDER BY version')))
+        .toEqual(journal.filter(row => Number(row.version) < 28));
+      expect(await db.query('SELECT id FROM ar_wiki_project_share')).toEqual([]);
 
       // Recreate the previous schema with a real device, private remark and historical order.
       await db.execute("ALTER TABLE ar_device ADD COLUMN remark_name varchar(255) NOT NULL DEFAULT ''");
