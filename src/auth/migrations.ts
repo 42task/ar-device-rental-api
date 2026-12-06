@@ -18,10 +18,10 @@ export async function migrateMemberships(db: Database): Promise<void> {
   // Old invitations did not bind a source authorization version. Expire them
   // before clearing consumer ownership; completed invitations remain history.
   if (upgrading) await db.execute('UPDATE ar_user_merchant_binding SET expires_ms=? WHERE consumed_ms IS NULL', [Date.now()]);
-  await db.execute("UPDATE ar_merchant_membership m JOIN ar_user u ON u.id=m.user_id SET m.status='revoked',m.authorization_version=m.authorization_version+1,m.updated_ms=? WHERE u.role='root' AND m.status='active'", [Date.now()]);
+  await db.execute("UPDATE ar_merchant_membership m JOIN ar_user u ON u.id=m.user_id SET m.status='revoked',m.authorization_version=m.authorization_version+1,m.updated_ms=? WHERE u.role IN ('root','developer') AND m.status='active'", [Date.now()]);
   await db.execute(`UPDATE ar_user u LEFT JOIN ar_merchant_membership m ON m.user_id=u.id AND m.status='active'
     SET u.role=CASE WHEN m.role IN ('manager','adminer') THEN m.role ELSE 'user' END,
       u.merchant_id=CASE WHEN m.role IN ('manager','adminer') THEN m.merchant_id ELSE NULL END
-    WHERE u.role<>'root'`);
-  await db.execute("UPDATE ar_user SET merchant_id=NULL WHERE role='root'");
+    WHERE u.role NOT IN ('root','developer')`);
+  await db.execute("UPDATE ar_user SET merchant_id=NULL WHERE role IN ('root','developer')");
 }

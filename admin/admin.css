@@ -666,3 +666,18 @@ dialog::backdrop { background: #10244766; }
   .wiki-link-row { align-items: flex-start; }
   .wiki-frame { min-height: 72vh; }
 }
+
+.wiki-projects { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr)); gap: 20px; list-style: none; margin: 0; padding: 0; align-items: stretch; }
+.wiki-project-card { display: flex; flex-direction: column; height: 100%; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface, #fff); color: var(--text); text-decoration: none; }
+.wiki-project-card:hover, .wiki-project-card:focus-visible { border-color: var(--primary, #1951f0); }
+.wiki-project-cover { display: block; width: 100%; aspect-ratio: 16 / 8; object-fit: cover; background: #e2eaf4; }
+.wiki-project-text { display: grid; align-content: start; flex: 1; gap: 9px; padding: 18px; }
+.wiki-project-text h2, .wiki-project-text p { margin: 0; }
+.wiki-project-text h2 { font-size: 1.15rem; }
+.wiki-project-text p { line-height: 1.55; color: var(--muted); }
+.wiki-project-action { margin-top: 5px; font-weight: 700; color: var(--primary, #1951f0); }
+.wiki-detail-bar { display: flex; flex-wrap: wrap; align-items: center; }
+.wiki-back { text-decoration: none; }
+.wiki-project-settings { margin: 0; }
+.wiki-project-settings summary { width: fit-content; cursor: pointer; font-weight: 650; }
+.wiki-project-settings .wiki-card { margin-top: 10px; }

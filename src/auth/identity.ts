@@ -2,7 +2,7 @@ import type { Row } from '../core/contracts';
 import type { Database } from '../core/database';
 import { ApiError } from '../core/errors';
 import { currentMerchant, entryMerchant } from '../merchants/context';
-import { userRole } from '../core/roles';
+import { isMerchantMemberRole, userRole } from '../core/roles';
 
 /** Explicit pre-merchant test/upgrade adapter, unavailable to production schemas. */
 export function legacyAccountAdapter(user: Row): boolean {
@@ -12,9 +12,11 @@ export function legacyAccountAdapter(user: Row): boolean {
 export async function loadAccountPermissions(db: Database, user: Row, userId = Number(user.id)): Promise<Row> {
   if (legacyAccountAdapter(user)) return { ...user, role: userRole(user) };
   if (!Number.isSafeInteger(userId) || userId < 1) throw new ApiError(503, '账号权限标识无效');
-  if (user.role === 'root') return { ...user, id: userId, role: 'root', merchant_id: null, membership: null };
+  if (user.role === 'root' || user.role === 'developer') {
+    return { ...user, id: userId, role: user.role, merchant_id: null, membership: null };
+  }
   const membership = await db.one('SELECT * FROM ar_merchant_membership WHERE user_id=?', [userId]);
-  const active = membership?.status === 'active' && ['manager', 'adminer'].includes(membership.role);
+  const active = membership?.status === 'active' && isMerchantMemberRole(membership.role);
   return { ...user, id: userId, role: active ? membership.role : 'user', merchant_id: active ? Number(membership.merchant_id) : null,
     membership: active ? membership : null, authorization_version: Number(membership?.authorization_version ?? 0) };
 }

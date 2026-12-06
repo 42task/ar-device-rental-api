@@ -23,7 +23,7 @@ import { requireManager } from './core/roles';
 import { registerVenues } from './venues';
 import { clientCapabilities, requireClientProtocol } from './core/client-protocol';
 
-interface ApplicationOptions { db?: Database; client?: WeChatClient; auth?: RentalAuth; merchants?: MerchantRegistry | false; wikiRoot?: string }
+interface ApplicationOptions { db?: Database; client?: WeChatClient; auth?: RentalAuth; merchants?: MerchantRegistry | false; wikiRoot?: string; projectWikiRoot?: string }
 
 export function createApplication(options: ApplicationOptions = {}) {
   const db = options.db ?? new Database();
@@ -119,7 +119,7 @@ export function createApplication(options: ApplicationOptions = {}) {
   registerManagement(router, db, auth, rentals);
   registerRentalEvents(router, db, auth);
   registerRenters(router, db, auth);
-  registerWiki(app, router, db, admin, options.wikiRoot);
+  registerWiki(app, router, db, admin, options.wikiRoot, options.projectWikiRoot);
   router.mount(app);
   app.get(/^\/admin$/, (_req, res) => res.redirect(302, '/admin/'));
   app.use('/admin/', (_req, res, next) => {
