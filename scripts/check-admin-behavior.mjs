@@ -57,7 +57,7 @@ function fixture(role = 'root') {
   const location = new URL('https://admin.example.test/admin/#overview');
   const history = { state: null, replaceState(state, _title, href) { this.state = state; location.href = href; } };
   const window = { addEventListener: (type, handler) => windowEvents.set(type, handler), printCalls: 0, print() { this.printCalls++; } };
-  const context = vm.createContext({ document, window, location, history, URL, URLSearchParams, setTimeout: () => 0, clearTimeout() {}, fetch: async (path, options = {}) => { fetches.push({ path, ...options }); if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) }; calls.push({ path, ...options }); return { ok: true, json: async () => replies.length ? replies.shift() : path.startsWith('/api/v2/rental/admin/venues') ? { items: [{ id: 11, name: 'Synthetic venue', status: 'active', useFeeCents: 2000, depositCents: 10000, version: 3 }] } : ({ id: 11, role: JSON.parse(options.body || '{}').role }) }; }, pageLoads: 0 });
+  const context = vm.createContext({ document, window, location, history, URL, URLSearchParams, setTimeout: () => 0, clearTimeout() {}, fetch: async (path, options = {}) => { fetches.push({ path, ...options }); if (path.endsWith('/rental/capabilities')) return { ok: true, json: async () => ({ currentClientProtocol: 2, minClientProtocol: 2 }) }; if (path.endsWith('/auth/wiki-access')) return { ok: true, json: async () => ({ canRead: false }) }; calls.push({ path, ...options }); return { ok: true, json: async () => replies.length ? replies.shift() : path.startsWith('/api/v2/rental/admin/venues') ? { items: [{ id: 11, name: 'Synthetic venue', status: 'active', useFeeCents: 2000, depositCents: 10000, version: 3 }] } : ({ id: 11, role: JSON.parse(options.body || '{}').role }) }; }, pageLoads: 0 });
   vm.runInContext(source.replace(/\nboot\(\);\s*$/, '') + '\nconst originalLoadPage = loadPage; loadPage = () => { pageLoads++; }; globalThis.spec = { loadPage: originalLoadPage, useRealPages: () => { loadPage = originalLoadPage; }, heading, renderMerchants, renderMerchantContext, selectManagementMerchant, openMerchantVenues, refreshMerchants, managementMerchantId, managementMerchant, renderBranding, checkedBranding, venueAppearanceDialog, canManageBranding, canOpenPage, setPage: page => { state.page = page; }, api, merchantDialog, transferDialog, createDeviceDialog, configureDialog, venueDialog, renderVenues, renderToolbar, canManageVenues, canUseAdmin, canManageUsers, assignableRoles, roleLabel, completeLogin, boot, shell, deviceRow, deviceQrDialog, userRow, roleDialog, setContext: (merchant, merchants = []) => { state.merchantGeneration++; state.merchant = merchant; state.merchantId = merchant?.id || null; state.merchants = merchants; }, setUser: value => { state.user = value; }, advanceLogin: () => { state.loginGeneration++; }, getUser: () => state.user, getPage: () => state.page, getUserScope: () => state.filters.users.scope };', context);
   context.spec.setUser({ id: 10, role });
   return { context, spec: context.spec, document, app, calls, fetches, replies, windowEvents };
@@ -529,9 +529,9 @@ const deviceVenueFixtures = [
   { id: 22, merchantId: 2, name: 'South scenic venue', status: 'paused' },
 ];
 const venueDevice = (venueId, label = 'Venue device') => ({ device: { id: venueId, uuid: label, venueId, venueName: 'Venue ' + venueId, type: 'Rokid Studio2' }, venue: { id: venueId }, state: 'DISABLED', pricing: { enabled: false, useFeeCents: 100, depositCents: 500 } });
-function managerDevicesFixture(role = 'manager') {
+async function managerDevicesFixture(role = 'manager') {
   const f = fixture(role), own = { id: 2, name: 'Own merchant', code: 'own' };
-  f.spec.completeLogin({ user: { id: 10, role, merchantId: 2, authVersion: 1 }, managementMerchant: own, merchant: own }, () => true);
+  await f.spec.completeLogin({ user: { id: 10, role, merchantId: 2, authVersion: 1 }, managementMerchant: own, merchant: own }, () => true);
   f.spec.setPage('devices'); f.spec.useRealPages();
   return f;
 }
@@ -541,7 +541,7 @@ async function until(condition) {
   assert.ok(condition(), 'Expected asynchronous page state was not reached.');
 }
 {
-  const f = managerDevicesFixture();
+  const f = await managerDevicesFixture();
   f.context.fetch = async (path, options = {}) => {
     f.calls.push({ path, ...options });
     const query = new URL(path, f.context.location.origin).searchParams;
@@ -576,7 +576,7 @@ async function until(condition) {
 
 // A newer venue selection clears old rows immediately and cannot be overwritten by a late response.
 {
-  const f = managerDevicesFixture(), delayed = deferred(), started = deferred();
+  const f = await managerDevicesFixture(), delayed = deferred(), started = deferred();
   f.context.fetch = async (path, options = {}) => {
     f.calls.push({ path, ...options });
     if (path.endsWith('/venues')) return { ok: true, json: async () => ({ items: deviceVenueFixtures }) };
@@ -592,7 +592,7 @@ async function until(condition) {
 
 // Device list, venue and summary requests cannot expire a newer session.
 for (const [role, expiredPath] of [['manager', '/venues'], ['manager', '/devices?'], ['adminer', '/devices?'], ['adminer', '/overview']]) {
-  const f = managerDevicesFixture(role), response = deferred(), started = deferred();
+  const f = await managerDevicesFixture(role), response = deferred(), started = deferred();
   f.context.fetch = async path => {
     if (path.includes(expiredPath)) { started.resolve(); return response.promise; }
     return { ok: true, json: async () => ({ items: path.endsWith('/venues') ? [deviceVenueFixtures[0]] : [] }) };
@@ -607,7 +607,7 @@ for (const [role, expiredPath] of [['manager', '/venues'], ['manager', '/devices
 
 // Selection is revalidated on every query; empty, failed or foreign venue lists never fall back to all devices.
 for (const mode of ['empty', 'foreign', 'failed']) {
-  const f = managerDevicesFixture();
+  const f = await managerDevicesFixture();
   f.context.fetch = async (path, options = {}) => {
     f.calls.push({ path, ...options });
     if (mode === 'failed') throw Error('Synthetic venue network failure');
@@ -617,7 +617,7 @@ for (const mode of ['empty', 'foreign', 'failed']) {
   assert.match(f.app.textContent, mode === 'empty' ? /当前商户暂无景点/ : /数据暂时无法加载/);
 }
 {
-  const f = managerDevicesFixture(); let venues = deviceVenueFixtures;
+  const f = await managerDevicesFixture(); let venues = deviceVenueFixtures;
   f.context.fetch = async (path, options = {}) => {
     f.calls.push({ path, ...options }); return { ok: true, json: async () => path.endsWith('/venues') ? { items: venues } : { items: [venueDevice(21)], page: 1, total: 1 } };
   };
@@ -629,7 +629,7 @@ for (const mode of ['empty', 'foreign', 'failed']) {
 
 // Account, role, authorization, merchant and login changes reject a device response from the old context.
 for (const invalidation of ['account', 'role', 'authorization', 'merchant', 'login']) {
-  const f = managerDevicesFixture(), delayed = deferred(), started = deferred();
+  const f = await managerDevicesFixture(), delayed = deferred(), started = deferred();
   f.context.fetch = async (path, options = {}) => {
     f.calls.push({ path, ...options });
     if (path.endsWith('/venues')) return { ok: true, json: async () => ({ items: [deviceVenueFixtures[0]] }) };
@@ -646,14 +646,14 @@ for (const invalidation of ['account', 'role', 'authorization', 'merchant', 'log
 
 // An unfiltered merchant response cannot be displayed as one selected venue.
 {
-  const f = managerDevicesFixture();
+  const f = await managerDevicesFixture();
   f.context.fetch = async (path, options = {}) => { f.calls.push({ path, ...options }); return { ok: true, json: async () => path.endsWith('/venues') ? { items: [deviceVenueFixtures[0]] } : { items: [venueDevice(22, 'Out-of-venue device')], page: 1, total: 1 } }; };
   await f.spec.loadPage(); assert.equal(f.app.querySelector('.devices-table'), null); assert.doesNotMatch(f.app.textContent, /Out-of-venue device/); assert.match(f.app.textContent, /设备景点范围已变化/);
 }
 
 // Adminer keeps the whole merchant device view and does not need a venue picker.
 {
-  const f = managerDevicesFixture('adminer');
+  const f = await managerDevicesFixture('adminer');
   f.context.fetch = async (path, options = {}) => { f.calls.push({ path, ...options }); return { ok: true, json: async () => path.endsWith('/overview') ? { devices: { total: 2 } } : { items: [venueDevice(21), venueDevice(22)], page: 1, total: 2 } }; };
   await f.spec.loadPage(); assert.equal(currentVenueSelect(f), undefined); assert.equal(f.calls.some(call => call.path.endsWith('/venues')), false);
   const query = new URL(f.calls.find(call => call.path.includes('/devices?')).path, f.context.location.origin).searchParams;
@@ -1245,7 +1245,7 @@ const syntheticVenue = { id: 11, merchantId: 2, name: 'Synthetic venue', address
 for (const role of ['adminer', 'manager']) {
   const f = fixture(role), own = { id: 2, code: 'own', name: 'Own merchant' }, other = { id: 3, code: 'other', name: 'Other merchant' };
   f.context.location.searchParams.set('merchantId', '3');
-  f.spec.completeLogin({ user: { id: 10, role, merchantId: 99 }, managementMerchant: own, merchant: { id: 1, name: 'Entry legacy alias' } }, () => true);
+  await f.spec.completeLogin({ user: { id: 10, role, merchantId: 99 }, managementMerchant: own, merchant: { id: 1, name: 'Entry legacy alias' } }, () => true);
   f.spec.setContext(other, [other]); f.spec.renderMerchantContext();
   assert.equal(f.spec.managementMerchantId(), 2); assert.equal(f.app.querySelector('#merchant-context').querySelector('select'), null);
   assert.equal(f.context.location.searchParams.get('merchantId'), '2');
@@ -1736,3 +1736,102 @@ for (const change of ['merchant', 'role']) { const f = await appearanceFixture('
 }
 for (const corrupt of [response => { response.venue.id = 12; }, response => { response.venue.merchantId = 3; }]) { const reply = appearanceReply(); corrupt(reply); const f = await appearanceFixture('root', reply); assert.match(f.form.textContent, /景点样式响应无效/); assert.equal(f.form.querySelector('input'), null); }
 console.log('Venue appearance scope, default styling, safe independent hero uploads, conflicts and delayed-response isolation verified.');
+
+// The fixed Wiki assignment is independent of the currently selected operational merchant.
+{
+  const f = fixture('root');
+  const unrelated = { id: 77, name: 'Operational merchant' };
+  f.spec.setContext(unrelated, [unrelated]);
+  f.context.location.hash = '#wiki';
+  f.spec.shell(true);
+  assert.equal(f.spec.canOpenPage('wiki'), true);
+  const settings = { canRead: true, merchantId: 2, merchants: [{ id: 2, name: 'Assigned', status: 'paused' }, { id: 9, name: 'Eligible', status: 'active' }, { id: 6, name: 'Paused', status: 'paused' }] };
+  const linkPath = '/api/v2/rental/wiki-share/' + 'a'.repeat(64) + '/';
+  const expiresAt = '2027-01-02T00:00:00.000Z';
+  const paths = f.calls;
+  let currentLink = false, rejectRevocation = true;
+  f.context.fetch = async (path, opts = {}) => {
+    paths.push({ path, ...opts });
+    if (path.endsWith('/wiki-access')) {
+      if (opts.method === 'PUT') settings.merchantId = JSON.parse(opts.body).merchantId;
+      return { ok: true, json: async () => settings };
+    }
+    if (path.endsWith('/wiki-links') && opts.method === 'POST') {
+      currentLink = true;
+      return { ok: true, json: async () => ({ id: 19, urlPath: linkPath, expiresAt }) };
+    }
+    if (path.endsWith('/wiki-links/19') && opts.method === 'DELETE') {
+      if (rejectRevocation) return { ok: false, status: 500, json: async () => ({ message: 'Synthetic revoke failure' }) };
+      currentLink = false;
+      return { ok: true, json: async () => ({ success: true }) };
+    }
+    return { ok: true, json: async () => ({ items: currentLink ? [{ id: 19, expiresAt, createdAt: '2027-01-01T00:00:00.000Z' }] : [] }) };
+  };
+  f.spec.useRealPages();
+  await f.spec.loadPage();
+  assert.equal(f.app.querySelector('iframe').getAttribute('src'), '/api/v2/rental/admin/wiki/');
+  assert.equal(f.app.querySelector('iframe').getAttribute('referrerpolicy'), 'no-referrer');
+  const select = f.app.querySelector('.wiki-form').querySelector('select');
+  assert.equal(select.value, '2');
+  assert.equal(select.children.some(option => option.value === '77' || option.value === '6'), false);
+  assert.equal(select.children.find(option => option.value === '2').disabled, true);
+  assert.match(select.children.find(option => option.value === '2').textContent, /已暂停/);
+  select.value = '9';
+  await select.emit('change');
+  await f.app.querySelector('.wiki-form').emit('submit');
+  assert.equal(settings.merchantId, 9);
+  const savedSelect = f.app.querySelector('.wiki-form').querySelector('select');
+  savedSelect.value = '';
+  await savedSelect.emit('change');
+  await f.app.querySelector('.wiki-form').emit('submit');
+  assert.equal(settings.merchantId, null);
+  const writes = paths.filter(call => call.method === 'PUT');
+  assert.deepEqual(JSON.parse(writes[0].body), { merchantId: 9 });
+  assert.deepEqual(JSON.parse(writes[1].body), { merchantId: null });
+  assert.equal(writes[0].headers['X-Merchant-Id'], undefined);
+  const findButton = text => f.app.querySelectorAll('button').find(node => node.textContent === text);
+  assert.match(f.app.textContent, /原件需在后台下载/);
+  await findButton('创建 24 小时只读链接').emit('click');
+  const created = f.app.querySelector('.wiki-created-link');
+  assert.equal(created.querySelector('input').value, new URL(linkPath, f.context.location.origin).href);
+  assert.equal(created.querySelector('a').rel, 'noopener noreferrer');
+  const revoke = findButton('撤销');
+  const revokeEvent = { currentTarget: revoke };
+  const failedRevoke = revoke.listeners.get('click')[0].handler(revokeEvent);
+  revokeEvent.currentTarget = null;
+  await failedRevoke;
+  assert.equal(revoke.disabled, false);
+  assert.equal(f.app.querySelectorAll('.wiki-status').some(node => /Synthetic revoke failure/.test(node.textContent)), true);
+  rejectRevocation = false;
+  await revoke.emit('click');
+  assert.equal(currentLink, false);
+  assert.equal(created.querySelector('input'), null);
+  assert.equal(paths.some(call => call.path.endsWith('/wiki-links/19') && call.method === 'DELETE'), true);
+}
+for (const [role, serverAccess] of [['manager', true], ['adminer', false], ['adminer', true]]) {
+  const f = fixture(role);
+  const merchant = { id: 2, name: 'Synthetic' };
+  f.context.location.hash = '#wiki';
+  f.context.fetch = async (path, opts = {}) => {
+    f.calls.push({ path, ...opts });
+    if (path.endsWith('/auth/wiki-access')) return { ok: true, json: async () => ({ canRead: serverAccess }) };
+    return { ok: true, json: async () => ({ items: [] }) };
+  };
+  await f.spec.completeLogin({ user: { id: 12, role, merchantId: 2 }, managementMerchant: merchant }, () => true);
+  const expected = role === 'adminer' && serverAccess;
+  assert.equal(f.spec.canOpenPage('wiki'), expected);
+  assert.equal(f.app.querySelector('#wiki-nav')?.hidden === false, expected);
+  assert.equal(f.calls.some(call => call.path.endsWith('/auth/wiki-access')), role === 'adminer');
+  if (expected) {
+    f.spec.useRealPages();
+    await f.spec.loadPage();
+    assert.ok(f.app.querySelector('iframe'));
+    assert.equal(f.app.querySelector('.wiki-form'), null);
+    f.context.fetch = async () => ({ ok: true, json: async () => ({ canRead: false }) });
+    await f.windowEvents.get('focus')();
+    assert.equal(f.app.querySelector('iframe'), null);
+    assert.equal(f.app.querySelector('#wiki-nav').hidden, true);
+    assert.equal(f.context.location.hash, '#overview');
+  } else assert.equal(f.app.querySelector('iframe'), null);
+}
+console.log('Wiki tenant assignment, authorization, revocation and safe share-link controls verified.');

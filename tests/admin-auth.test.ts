@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminAuth } from '../src/admin/auth';
@@ -7,12 +11,19 @@ import type { Database } from '../src/core/database';
 import type { Row } from '../src/core/contracts';
 import { WeChatClient } from '../src/payments/wechat';
 import { DeviceService } from '../src/devices/service';
+import { createApplication } from '../src/application';
+import request from './http-client';
 
 const appId = 'wx03dbf50c15cac06f', origin = 'https://admin.example.test';
 const opened: DatabaseSync[] = [];
-afterEach(() => { opened.splice(0).forEach(db => db.close()); vi.unstubAllEnvs(); });
+const wikiRoots: string[] = [];
+afterEach(() => {
+  opened.splice(0).forEach(db => db.close());
+  wikiRoots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true }));
+  vi.unstubAllEnvs();
+});
 
-async function fixture() {
+async function fixture(start = 1_800_000_000_000) {
   const sqlite = new DatabaseSync(':memory:'); opened.push(sqlite);
   sqlite.exec(`CREATE TABLE ar_user(id INTEGER PRIMARY KEY,appid TEXT,openid TEXT,role TEXT,nickname TEXT,avatar TEXT,tel TEXT,unionid TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
     INSERT INTO ar_user(id,appid,openid,role) VALUES(1,'${appId}','manager-openid','manager'),(2,'${appId}','ordinary-openid','user'),(3,'${appId}','other-openid','manager'),(4,'${appId}','root-openid','root'),(5,'${appId}','adminer-openid','adminer'),(6,'${appId}','peer-openid','adminer');
@@ -31,7 +42,7 @@ async function fixture() {
     async insert(table: string, data: Row) { const entries = Object.entries(data); const result = await this.execute(`INSERT INTO ${table} (${entries.map(([name]) => name)}) VALUES (${entries.map(() => '?')})`, entries.map(([, value]) => value)); return (await this.one(`SELECT * FROM ${table} WHERE id=?`, [result.insertId]))!; },
     async transaction<T>(operation: (tx: any) => Promise<T>): Promise<T> { sqlite.exec('BEGIN'); try { const result = await operation(this); sqlite.exec('COMMIT'); return result; } catch (error) { sqlite.exec('ROLLBACK'); throw error; } },
   };
-  let now = 1_800_000_000_000;
+  let now = start;
   const client = { config: { appId }, codeSession: vi.fn(async (code: string): Promise<Row> => ({ openid: code + '-openid' })), unlimitedCode: vi.fn(async () => Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0])) };
   const auth = new RentalAuth(db as unknown as Database, client as any, { jwtSecret: 'admin-test-signing-key-at-least-32-bytes', now: () => now });
   const admin = new AdminAuth(db as unknown as Database, client as any, auth, { publicOrigin: origin, now: () => now });
@@ -60,7 +71,7 @@ async function fixture() {
     return { result, context, cookie: cookieFrom(context, 'ar_admin_session') };
   };
   const changeRole = (input: Parameters<typeof ctx>[0]) => router.routes.find(item => item.method === 'PUT' && item.path === '/v2/rental/admin/users/:id/role')!.handler(ctx({ ...input, method: 'PUT' })) as Promise<Row>;
-  return { db, client, auth, admin, tokens, ctx, route, invoke, create, approve, consume, changeRole, advance: (ms: number) => { now += ms; } };
+  return { db, sqlite, client, auth, admin, tokens, ctx, route, invoke, create, approve, consume, changeRole, advance: (ms: number) => { now += ms; } };
 }
 
 describe('durable admin scan login', () => {
@@ -262,5 +273,191 @@ describe('WeChat admin login codes', () => {
       ? new Response(JSON.stringify({ access_token: 'synthetic-test-token-12345', expires_in: 7200 }))
       : new Response(jpeg, { headers: { 'Content-Type': 'image/jpeg' } }) });
     expect(await client.unlimitedCode('a'.repeat(32), 'develop')).toEqual(jpeg);
+  });
+});
+
+const wikiAuthPath = '/api/v2/rental/admin/auth';
+const wikiPath = '/api/v2/rental/admin/wiki/';
+const wikiFixtureFile = 'files/docs/fixture.txt';
+const wikiFixtureImage = 'media/assets/preview.jpg';
+
+async function wikiFixture() {
+  const f = await fixture(Date.now());
+  vi.stubEnv('PUBLIC_ORIGIN', origin);
+  const cookies: Record<string, string> = {};
+  for (const name of ['root', 'adminer', 'peer', 'manager']) {
+    const challenge = await f.create();
+    await f.approve(challenge, name);
+    cookies[name] = (await f.consume(challenge)).cookie;
+  }
+
+  // Let the existing fixture issue real browser sessions before adding the merchant schema.
+  f.sqlite.exec(`
+    ALTER TABLE ar_user ADD COLUMN merchant_id INTEGER;
+    ALTER TABLE ar_user ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0;
+    UPDATE ar_user SET merchant_id=11 WHERE id IN (1,5);
+    UPDATE ar_user SET merchant_id=22 WHERE id=6;
+    CREATE TABLE ar_merchant(id INTEGER PRIMARY KEY,code TEXT,name TEXT,status TEXT,app_id TEXT);
+    INSERT INTO ar_merchant VALUES(11,'alpha','Alpha','active','${appId}'),(22,'beta','Beta','active','${appId}');
+    CREATE TABLE ar_merchant_membership(
+      user_id INTEGER PRIMARY KEY,merchant_id INTEGER,role TEXT,status TEXT,authorization_version INTEGER DEFAULT 0);
+    INSERT INTO ar_merchant_membership(user_id,merchant_id,role,status)
+      VALUES(1,11,'manager','active'),(5,11,'adminer','active'),(6,22,'adminer','active');
+    CREATE TABLE ar_wiki_owner(
+      id INTEGER PRIMARY KEY CHECK(id=1),merchant_id INTEGER,version INTEGER NOT NULL,updated_by INTEGER,updated_ms INTEGER);
+    INSERT INTO ar_wiki_owner VALUES(1,NULL,0,NULL,0);
+    CREATE TABLE ar_wiki_share(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,token_hash TEXT NOT NULL UNIQUE,owner_version INTEGER NOT NULL,
+      created_by INTEGER NOT NULL,creator_role TEXT NOT NULL,creator_auth_version INTEGER NOT NULL,
+      created_ms INTEGER NOT NULL,expires_ms INTEGER NOT NULL,revoked_ms INTEGER);
+  `);
+  const wikiRoot = mkdtempSync(join(tmpdir(), 'rental-wiki-http-test-'));
+  wikiRoots.push(wikiRoot);
+  mkdirSync(join(wikiRoot, 'files', 'docs'), { recursive: true });
+  writeFileSync(join(wikiRoot, 'index.html'), '<!doctype html><title>Wiki HTTP fixture</title>');
+  writeFileSync(join(wikiRoot, 'data.js'), 'window.WIKI_DATA = { fixture: true };');
+  writeFileSync(join(wikiRoot, wikiFixtureFile), 'Wiki fixture attachment');
+  mkdirSync(join(wikiRoot, 'media', 'assets'), { recursive: true });
+  writeFileSync(join(wikiRoot, wikiFixtureImage), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  writeFileSync(join(wikiRoot, 'media', 'unlisted.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  const runtime = createApplication({
+    db: f.db as unknown as Database,
+    client: f.client as unknown as WeChatClient,
+    auth: f.auth,
+    merchants: false,
+    wikiRoot,
+  });
+  return { db: f.db, cookies, tokens: f.tokens, http: request(runtime.app) };
+}
+
+describe('rental Wiki HTTP authorization', () => {
+  it('limits private pages and direct assets to root or the current owner merchant adminer', async () => {
+    const { http, cookies, tokens, db } = await wikiFixture();
+    const accessPath = wikiAuthPath + '/wiki-access';
+    await http.get(accessPath).expect(401);
+    await http.get(accessPath).set('Cookie', cookies.root).expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({ canRead: true, merchantId: null });
+        expect(body.merchants).toEqual(expect.arrayContaining([
+          expect.objectContaining({ id: 11 }), expect.objectContaining({ id: 22 }),
+        ]));
+      });
+    await http.get(wikiPath).set('Cookie', cookies.root).expect(200).expect(/Wiki HTTP fixture/);
+    await http.get(accessPath).set('Cookie', cookies.adminer).expect(200)
+      .expect(({ body }) => expect(body.canRead).toBe(false));
+    await http.get(wikiPath).set('Cookie', cookies.adminer).expect(403);
+
+    await http.put(accessPath).set('Cookie', cookies.root)
+      .set('Origin', 'https://untrusted.example.test').send({ merchantId: 11 }).expect(403);
+    await http.put(accessPath).set('Cookie', cookies.adminer).set('Origin', origin)
+      .send({ merchantId: 11 }).expect(403);
+    await http.put(accessPath).set('Cookie', cookies.root).set('Origin', origin)
+      .send({ merchantId: 11 }).expect(200)
+      .expect(({ body }) => expect(body.merchantId).toBe(11));
+
+    await http.get(accessPath).set('Cookie', cookies.adminer).expect(200)
+      .expect(({ body }) => expect(body.canRead).toBe(true));
+    for (const role of ['peer', 'manager']) {
+      await http.get(accessPath).set('Cookie', cookies[role]).set('X-Merchant-Id', '11').expect(200)
+        .expect(({ body }) => expect(body.canRead).toBe(false));
+      await http.get(wikiPath + wikiFixtureFile).set('Cookie', cookies[role])
+        .set('X-Merchant-Id', '11').expect(403);
+    }
+    await http.get(wikiPath).set('Authorization', 'Bearer ' + tokens.ordinary).expect(401);
+    await http.get(wikiPath + 'data.js').expect(401);
+    await http.head(wikiPath + wikiFixtureFile).set('Range', 'bytes=0-3').expect(401);
+    await http.get(wikiPath + 'data.js').set('Cookie', cookies.adminer)
+      .expect('Cache-Control', /no-store/).expect(200).expect(/WIKI_DATA/);
+    await http.head(wikiPath + wikiFixtureFile).set('Cookie', cookies.adminer)
+      .expect('Cache-Control', /no-store/).expect(200);
+    await http.get(wikiPath + wikiFixtureFile).set('Cookie', cookies.adminer)
+      .expect('Cache-Control', /no-store/).expect(200).expect('Wiki fixture attachment');
+
+    await http.put(accessPath).set('Cookie', cookies.root).set('Origin', origin)
+      .send({ merchantId: 22 }).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies.adminer).expect(403);
+    await http.get(wikiPath).set('Cookie', cookies.peer).expect(200);
+
+    await db.execute("UPDATE ar_user SET role='manager' WHERE id=6");
+    await http.get(wikiPath).set('Cookie', cookies.peer).expect(403);
+    await http.put(accessPath).set('Cookie', cookies.root).set('Origin', origin)
+      .send({ merchantId: null }).expect(200)
+      .expect(({ body }) => expect(body.merchantId).toBeNull());
+    await http.post(wikiAuthPath + '/logout').set('Cookie', cookies.root)
+      .set('Origin', origin).send({}).expect(200);
+    await http.get(wikiPath).set('Cookie', cookies.root).expect(401);
+  });
+
+  it('serves read-only guest pages and previews across expiry, revocation and merchant changes', async () => {
+    const { http, cookies, db } = await wikiFixture();
+    const accessPath = wikiAuthPath + '/wiki-access';
+    const linksPath = wikiAuthPath + '/wiki-links';
+    const setOwner = async (merchantId: number | null) => {
+      await http.put(accessPath).set('Cookie', cookies.root).set('Origin', origin)
+        .send({ merchantId }).expect(200);
+    };
+    const createLink = async (cookie: string) => {
+      const { body } = await http.post(linksPath).set('Cookie', cookie)
+        .set('Origin', origin).send({}).expect('Cache-Control', /no-store/).expect(200);
+      expect(body.urlPath).toMatch(/^\/api\/v2\/rental\/wiki-share\/[0-9a-f]{64}\/$/);
+      expect(new Date(body.expiresAt).getTime()).toBeGreaterThan(Date.now());
+      return body as { id: number; urlPath: string; expiresAt: string };
+    };
+
+    await http.get(linksPath).expect(401);
+    await http.post(linksPath).set('Cookie', cookies.root).send({}).expect(403);
+    await http.post(linksPath).set('Cookie', cookies.adminer).set('Origin', origin)
+      .send({}).expect(403);
+    const initial = await createLink(cookies.root);
+    await http.get(initial.urlPath).expect(200).expect(/Wiki HTTP fixture/);
+    await setOwner(11);
+    await http.get(initial.urlPath + 'data.js').expect(404);
+
+    const issued = await createLink(cookies.adminer);
+    const token = issued.urlPath.split('/').at(-2)!;
+    const stored = await db.one('SELECT token_hash FROM ar_wiki_share WHERE id=?', [issued.id]);
+    expect(stored?.token_hash).toBe(createHash('sha256').update(token).digest('hex'));
+    const list = await http.get(linksPath).set('Cookie', cookies.adminer)
+      .expect('Cache-Control', /no-store/).expect(200);
+    expect(JSON.stringify(list.body)).not.toContain(token);
+    await http.get(issued.urlPath).expect('Cache-Control', /no-store/).expect(200)
+      .expect(/Wiki HTTP fixture/);
+    await http.get(issued.urlPath + wikiFixtureImage).expect('Content-Type', /image\/jpeg/)
+      .expect('Cache-Control', /no-store/).expect(200);
+    await http.head(issued.urlPath + wikiFixtureImage).expect('Content-Type', /image\/jpeg/).expect(200);
+    await http.get(issued.urlPath + wikiFixtureFile).expect(404);
+    await http.head(issued.urlPath + wikiFixtureFile).set('Range', 'bytes=0-3').expect(404);
+    await http.get(issued.urlPath + 'media/unlisted.jpg').expect(404);
+    await http.post(issued.urlPath).send({}).expect(404);
+    await http.post(linksPath).set('Origin', origin).set('Authorization', 'Bearer ' + token).send({}).expect(401);
+    await http.head(issued.urlPath + 'data.js').expect('Cache-Control', /no-store/).expect(200);
+    await http.get(issued.urlPath.replace(token, 'f'.repeat(64)) + 'data.js').expect(404);
+    await http.delete(linksPath + '/' + issued.id).set('Cookie', cookies.peer)
+      .set('Origin', origin).expect(403);
+    await http.delete(linksPath + '/' + issued.id).set('Cookie', cookies.adminer)
+      .set('Origin', origin).expect(200);
+    await http.get(issued.urlPath).expect(404);
+    await http.head(issued.urlPath + 'data.js').set('Range', 'bytes=0-3').expect(404);
+
+    const expired = await createLink(cookies.root);
+    await db.execute('UPDATE ar_wiki_share SET expires_ms=? WHERE id=?', [Date.now() - 1000, expired.id]);
+    await http.get(expired.urlPath + wikiFixtureImage).expect(404);
+
+    const changedIssuer = await createLink(cookies.adminer);
+    await db.execute('UPDATE ar_user SET auth_version=auth_version+1 WHERE id=5');
+    await http.get(changedIssuer.urlPath + 'data.js').expect(404);
+    const removedMember = await createLink(cookies.adminer);
+    await db.execute("UPDATE ar_merchant_membership SET status='revoked' WHERE user_id=5");
+    await http.get(removedMember.urlPath + 'data.js').expect(404);
+    await db.execute("UPDATE ar_merchant_membership SET status='active' WHERE user_id=5");
+
+    const reassigned = await createLink(cookies.adminer);
+    await setOwner(22);
+    await http.get(reassigned.urlPath + wikiFixtureImage).expect(404);
+    const newOwner = await createLink(cookies.peer);
+    await http.get(newOwner.urlPath).expect(200);
+    await setOwner(11);
+    await http.get(reassigned.urlPath).expect(404);
+    await http.get(newOwner.urlPath).expect(404);
   });
 });
