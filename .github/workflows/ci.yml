@@ -80,9 +80,6 @@ jobs:
           {
             echo 'tags<<IMAGE_TAGS'
             printf '%s:%s\n' "$IMAGE_REPOSITORY" "$GITHUB_REF_NAME"
-            if [[ "$GITHUB_REF_NAME" == publish ]]; then
-              printf '%s:latest\n' "$IMAGE_REPOSITORY"
-            fi
             echo IMAGE_TAGS
           } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4

@@ -24,12 +24,11 @@ Stack 明确设置 `TRUST_PROXY=1`，仅适用于这里已知的单跳 Traefik �
 main    -> hkccr.ccs.tencentyun.com/gdgeek/ar-device-rental-api:main
 develop -> hkccr.ccs.tencentyun.com/gdgeek/ar-device-rental-api:develop
 publish -> hkccr.ccs.tencentyun.com/gdgeek/ar-device-rental-api:publish
-           hkccr.ccs.tencentyun.com/gdgeek/ar-device-rental-api:latest
 ```
 
 仅发布上述四个标签，`latest` 只跟随 `publish`。Actions 需要本仓库的 `TENCENT_DOCKER_USERNAME`、`TENCENT_DOCKER_PASSWORD` 两个 Secrets；使用有目标仓库推送权限的账号，不能复用其他 GitHub 仓库中不可读取的 Secret 值。
 
-默认部署标签为 `publish`。正式部署优先使用成功工作流摘要记录的 `hkccr.ccs.tencentyun.com/gdgeek/ar-device-rental-api@sha256:...`，方便确认和回滚；四个标签都会随对应分支后续发布变化。部署后核对 `/health` 的 `gitCommit` 与该工作流提交号。
+默认部署标签为 `publish`。正式部署优先使用成功工作流摘要记录的 `hkccr.ccs.tencentyun.com/gdgeek/ar-device-rental-api@sha256:...`，方便确认和回滚；各分支标签随该分支后续发布变化。部署后核对 `/health` 的 `gitCommit` 与该工作流提交号。
 
 在 Portainer 的 Registries 中添加 `hkccr.ccs.tencentyun.com`，填写腾讯云容器镜像仓库的用户名及访问密码，账号须有目标镜像的拉取权限。凭据只保存到 Portainer 的 registry 配置，不写入 Git、Stack YAML 或镜像。确认腾讯云中的 `gdgeek/ar-device-rental-api` 镜像仓库及账号权限可用。香港地址是镜像存储位置；CI 不会自动登录或部署香港 Docker 宿主机，服务仍按下述步骤部署到选定的 Portainer 环境。
 
