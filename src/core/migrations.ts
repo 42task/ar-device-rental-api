@@ -6,11 +6,12 @@ import { migrateMemberships } from '../auth/migrations';
 import { migrateApplications } from '../applications/migrations';
 import { archiveDevicePricing, backfillDeviceAndOrderIdentifiers, backfillDeviceSerialNumbers, checkNormalizedDeviceUuids } from '../devices/migrations';
 
-export const SCHEMA_VERSION = 26;
-const CURRENT_ROLE_ENUM = "enum('user','manager','adminer','root')";
+export const SCHEMA_VERSION = 28;
+const CURRENT_ROLE_ENUM = "enum('user','manager','adminer','root','developer')";
+const ADMINER_ROLE_ENUM = "enum('user','manager','adminer','root')";
 const LEGACY_ROLE_ENUM = "enum('user','manager','admin','root')";
 const TRANSITIONAL_ROLE_ENUM = "enum('user','manager','admin','root','adminer')";
-const TABLES = new Set(['ar_schema_meta', 'ar_schema_migration', 'ar_device', 'ar_user', 'ar_role_audit', 'ar_admin_guard', 'ar_rental_config', 'ar_rental_order', 'ar_rental_slot', 'ar_rental_event', 'ar_rental_job', 'ar_user_phone', 'ar_admin_login_challenge', 'ar_admin_session', 'ar_merchant', 'ar_merchant_wechat_config', 'ar_user_wechat_identity', 'ar_user_merchant_binding', 'ar_user_phone_history', 'ar_merchant_audit', 'ar_venue', 'ar_merchant_membership', 'ar_application', 'ar_application_merchant', 'ar_legacy_device_pricing_archive', 'ar_merchant_branding', 'ar_venue_appearance', 'ar_user_avatar', 'ar_device_retired_identifier', 'ar_wiki_owner', 'ar_wiki_share']);
+const TABLES = new Set(['ar_schema_meta', 'ar_schema_migration', 'ar_device', 'ar_user', 'ar_role_audit', 'ar_admin_guard', 'ar_rental_config', 'ar_rental_order', 'ar_rental_slot', 'ar_rental_event', 'ar_rental_job', 'ar_user_phone', 'ar_admin_login_challenge', 'ar_admin_session', 'ar_merchant', 'ar_merchant_wechat_config', 'ar_user_wechat_identity', 'ar_user_merchant_binding', 'ar_user_phone_history', 'ar_merchant_audit', 'ar_venue', 'ar_merchant_membership', 'ar_application', 'ar_application_merchant', 'ar_legacy_device_pricing_archive', 'ar_merchant_branding', 'ar_venue_appearance', 'ar_user_avatar', 'ar_device_retired_identifier', 'ar_wiki_owner', 'ar_wiki_share', 'ar_wiki_project_owner', 'ar_wiki_project_share']);
 
 /** Each DDL step can resume after interruption; MySQL DDL is not transactional. */
 async function migrateMerchantColumns(db: Database): Promise<void> {
@@ -141,7 +142,7 @@ export async function migrate(db: Database, root = process.cwd()): Promise<void>
             if (statement.includes('MODIFY COLUMN role')) {
               const column = await connection.one("SHOW COLUMNS FROM ar_user WHERE Field='role'");
               // Never narrow an enum after the rename has begun or completed.
-              if ([LEGACY_ROLE_ENUM, TRANSITIONAL_ROLE_ENUM, CURRENT_ROLE_ENUM].includes(column?.Type)) continue;
+              if ([LEGACY_ROLE_ENUM, TRANSITIONAL_ROLE_ENUM, ADMINER_ROLE_ENUM, CURRENT_ROLE_ENUM].includes(column?.Type)) continue;
             } else if (statement.includes('ADD COLUMN root_singleton')) {
               const column = await connection.one("SELECT GENERATION_EXPRESSION AS expression FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='ar_user' AND COLUMN_NAME='root_singleton'");
               if (column) {
@@ -158,9 +159,9 @@ export async function migrate(db: Database, root = process.cwd()): Promise<void>
           }
           if (filename === '008-adminer-role.sql' && statement.includes('MODIFY COLUMN role')) {
             const column = await connection.one("SHOW COLUMNS FROM ar_user WHERE Field='role'");
-            const target = statement.includes(TRANSITIONAL_ROLE_ENUM) ? TRANSITIONAL_ROLE_ENUM : CURRENT_ROLE_ENUM;
-            // Fresh databases and completed runs already use the final enum.
-            if (column?.Type === CURRENT_ROLE_ENUM || column?.Type === target) continue;
+            const target = statement.includes(TRANSITIONAL_ROLE_ENUM) ? TRANSITIONAL_ROLE_ENUM : ADMINER_ROLE_ENUM;
+            // A later role migration must survive re-running the historical rename.
+            if ([ADMINER_ROLE_ENUM, CURRENT_ROLE_ENUM, target].includes(column?.Type)) continue;
           }
           await connection.execute(statement);
         }
@@ -199,6 +200,14 @@ export async function migrate(db: Database, root = process.cwd()): Promise<void>
         { version: 25, filename: '025-drop-device-remark-name.sql',
           alreadyApplied: async (db: Database) => !await db.one("SHOW COLUMNS FROM ar_device WHERE Field='remark_name'") },
         { version: 26, filename: '026-wiki-ownership.sql' },
+        { version: 27, filename: '027-global-developer.sql',
+          alreadyApplied: async (db: Database) => {
+            const column = await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'");
+            if (column?.Type === CURRENT_ROLE_ENUM) return true;
+            if (column?.Type !== ADMINER_ROLE_ENUM) throw new Error('Unexpected ar_user.role enum before migration 27.');
+            return false;
+          } },
+        { version: 28, filename: '028-project-wikis.sql' },
       ]) {
         const source = await readFile(resolve(root, 'database', step.filename), 'utf8');
         const checksum = createHash('sha256').update(source).digest('hex');

@@ -4,7 +4,7 @@ import mysql from 'mysql2/promise';
 import { describe, expect, it } from 'vitest';
 import { Database } from '../../src/core/database';
 import { migrate, SCHEMA_VERSION, validRootUniquenessExpression } from '../../src/core/migrations';
-import { assignableRoles, canManageUsers, hasDeviceManagement } from '../../src/core/roles';
+import { assignableRoles, canManageUsers, canUseAdminConsole, hasDeviceManagement, requireAdminConsole } from '../../src/core/roles';
 
 async function withLegacyDatabase(check: (db: Database) => Promise<void>, schemaVersion: 5 | 6 = 5): Promise<void> {
   if (!['127.0.0.1', 'localhost'].includes(process.env.MYSQL_HOST || '') || process.env.MYSQL_DATABASE !== 'ar_rental_test') throw new Error('Use the dedicated localhost AR rental test environment.');
@@ -40,7 +40,7 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL four-level role
       const generated = await db.one("SELECT GENERATION_EXPRESSION AS expression FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='ar_user' AND COLUMN_NAME='root_singleton'");
       expect(validRootUniquenessExpression(generated!.expression)).toBe(true);
       expect(Number((await db.one('SELECT version FROM ar_schema_meta'))!.version)).toBe(SCHEMA_VERSION);
-      expect((await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'"))!.Type).toBe("enum('user','manager','adminer','root')");
+      expect((await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'"))!.Type).toBe("enum('user','manager','adminer','root','developer')");
       expect(await db.query('SELECT id,role FROM ar_user ORDER BY id')).toEqual([{ id: 1, role: 'root' }, { id: 2, role: 'manager' }, { id: 3, role: 'user' }]);
       await db.execute("UPDATE ar_user SET role='adminer' WHERE id=2");
       await expect(db.execute("UPDATE ar_user SET role='root' WHERE id=3")).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
@@ -93,7 +93,7 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL four-level role
 
       await migrate(db); await migrate(db);
 
-      expect((await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'"))!.Type).toBe("enum('user','manager','adminer','root')");
+      expect((await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'"))!.Type).toBe("enum('user','manager','adminer','root','developer')");
       expect(Number((await db.one('SELECT version FROM ar_schema_meta'))!.version)).toBe(SCHEMA_VERSION);
       expect(await db.query('SELECT id,role FROM ar_user ORDER BY id')).toEqual([{ id: 1, role: 'root' }, { id: 2, role: 'adminer' }, { id: 3, role: 'adminer' }, { id: 4, role: 'manager' }, { id: 5, role: 'user' }]);
       expect(await db.query('SELECT id,appid,openid,nickname,created_at FROM ar_user ORDER BY id')).toEqual(accountsBefore);
@@ -108,7 +108,15 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL four-level role
       expect(assignableRoles(adminer, manager)).toEqual(['user', 'manager']);
       expect(assignableRoles(adminer, peer)).toEqual([]);
       expect(assignableRoles(adminer, root)).toEqual([]);
-      expect(assignableRoles(root, adminer)).toEqual(['user', 'manager', 'adminer']);
+      expect(assignableRoles(root, adminer)).toEqual(['user', 'developer', 'manager', 'adminer']);
+      const developer = { id: 999, role: 'developer' };
+      expect(canUseAdminConsole(developer)).toBe(true);
+      expect(() => requireAdminConsole(developer)).not.toThrow();
+      expect(() => requireAdminConsole({ role: 'user' })).toThrow();
+      expect(hasDeviceManagement(developer)).toBe(false);
+      expect(canManageUsers(developer)).toBe(false);
+      expect(assignableRoles(adminer, developer)).toEqual([]);
+      expect(assignableRoles(developer, manager)).toEqual([]);
       await expect(db.execute("UPDATE ar_user SET role='admin' WHERE id=2")).rejects.toMatchObject({ errno: 1265 });
       expect((await db.one('SELECT role FROM ar_user WHERE id=2'))!.role).toBe('adminer');
       await expect(db.execute("UPDATE ar_user SET role='root' WHERE id=3")).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
@@ -127,10 +135,53 @@ describe.skipIf(process.env.RUN_INTEGRATION !== '1')('real MySQL four-level role
 
       expect(await db.query('SELECT id,role FROM ar_user ORDER BY id')).toEqual([{ id: 1, role: 'root' }, { id: 2, role: 'adminer' }, { id: 3, role: 'adminer' }, { id: 4, role: 'user' }]);
       expect(await db.query('SELECT id,previous_role,next_role FROM ar_role_audit')).toEqual([{ id: 31, previous_role: 'adminer', next_role: 'adminer' }]);
-      expect((await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'"))!.Type).toBe("enum('user','manager','adminer','root')");
+      expect((await db.one("SHOW COLUMNS FROM ar_user WHERE Field='role'"))!.Type).toBe("enum('user','manager','adminer','root','developer')");
       expect(Number((await db.one('SELECT version FROM ar_schema_meta'))!.version)).toBe(SCHEMA_VERSION);
       await expect(db.insert('ar_user', { appid: 'wx1111111111111111', openid: 'synthetic-retired-role', role: 'admin' })).rejects.toMatchObject({ errno: 1265 });
       await expect(db.execute("UPDATE ar_user SET role='root' WHERE id=4")).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
     }, 6);
+  });
+
+  it('adds global developers in schema 27 and recovers if the enum change committed before its journal write', async () => {
+    await withLegacyDatabase(async db => {
+      await migrate(db);
+      const journal = 'SELECT version,checksum,applied_ms FROM ar_schema_migration ORDER BY version';
+      const baseline = await db.query(journal);
+      const expectedChecksum = baseline.find(row => Number(row.version) === 27)?.checksum;
+      expect(expectedChecksum).toMatch(/^[a-f0-9]{64}$/);
+
+      // Recreate a schema 26 enum before adding any developer data.
+      await db.execute("ALTER TABLE ar_user MODIFY COLUMN role enum('user','manager','adminer','root') NOT NULL DEFAULT 'user'");
+      await db.execute('DELETE FROM ar_schema_migration WHERE version>=27');
+      await db.execute('UPDATE ar_schema_meta SET version=26');
+      const appid = 'wx03dbf50c15cac06f';
+      for (const [id, role] of [[1, 'user'], [2, 'manager'], [3, 'adminer'], [4, 'root']] as const) {
+        await db.insert('ar_user', { id, appid, openid: 'synthetic-schema26-role-' + id, role });
+      }
+      const roles = 'SELECT role,role+0 AS ordinal FROM ar_user ORDER BY id';
+      const priorRoles = await db.query(roles);
+      expect(priorRoles.map(row => Number(row.ordinal))).toEqual([1, 2, 3, 4]);
+      await migrate(db);
+      expect(await db.query(roles)).toEqual(priorRoles);
+      expect(await db.one('SELECT version FROM ar_schema_meta')).toEqual({ version: SCHEMA_VERSION });
+
+      await db.insert('ar_user', { id: 5, appid, openid: 'synthetic-global-developer', role: 'developer', merchant_id: null });
+      expect(await db.one('SELECT role,merchant_id,root_singleton FROM ar_user WHERE id=5'))
+        .toEqual({ role: 'developer', merchant_id: null, root_singleton: null });
+      expect(Number((await db.one('SELECT role+0 AS ordinal FROM ar_user WHERE id=5'))!.ordinal)).toBe(5);
+      expect(await db.one('SELECT user_id FROM ar_merchant_membership WHERE user_id=5')).toBeNull();
+      await expect(db.execute("UPDATE ar_user SET role='root' WHERE id=5")).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
+
+      // Leave the expanded enum and developer in place to mimic a committed DDL.
+      await db.execute('DELETE FROM ar_schema_migration WHERE version>=27');
+      await db.execute('UPDATE ar_schema_meta SET version=26');
+      await migrate(db);
+      expect(await db.one('SELECT role,merchant_id FROM ar_user WHERE id=5')).toEqual({ role: 'developer', merchant_id: null });
+      expect(await db.one('SELECT checksum FROM ar_schema_migration WHERE version=27')).toEqual({ checksum: expectedChecksum });
+      const recovered = await db.query(journal);
+      expect(recovered.filter(row => Number(row.version) < 27)).toEqual(baseline.filter(row => Number(row.version) < 27));
+      await migrate(db);
+      expect(await db.query(journal)).toEqual(recovered);
+    });
   });
 });

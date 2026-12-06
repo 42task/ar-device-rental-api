@@ -1,7 +1,8 @@
 const API = '/api/v2';
 const AUTH = '/rental/admin/auth';
-const WIKI_ACCESS = AUTH + '/wiki-access';
-const WIKI_LINKS = AUTH + '/wiki-links';
+const WIKI_PROJECTS = AUTH + '/wiki-projects';
+const WIKI_PROJECT_FILES = '/api/v2/rental/admin/wiki-projects/';
+const wikiProjectIdPattern = /^[a-z][a-z0-9-]{0,47}$/;
 let wikiChannel = null;
 const CLIENT_PROTOCOL = 2;
 let clientBuild = 'admin-protocol2-dev', clientCapabilities = null, capabilitiesRequest = null;
@@ -18,7 +19,7 @@ async function requireClientProtocol() {
   if (CLIENT_PROTOCOL < clientCapabilities.minClientProtocol) { const error = new Error('当前后台需要更新，请刷新页面后重试。历史订单仍可查询。'); error.status = 426; error.code = 'CLIENT_UPGRADE_REQUIRED'; throw error; }
 }
 const app = document.querySelector('#app');
-const state = { user: null, merchant: null, managementMerchant: null, wikiAccess: null, wikiRequest: null, merchants: [], merchantId: null, merchantGeneration: 0, merchantRefreshGeneration: 0, deviceVenue: { scope: '', items: [], selectedId: null }, page: 'overview', sequence: 0, timer: null, challenge: null, loginGeneration: 0, filters: { devices: { page: 1, search: '' }, orders: { page: 1, search: '', status: '' }, users: { page: 1, search: '', scope: 'employees' } } };
+const state = { user: null, merchant: null, managementMerchant: null, wikiProjects: [], wikiRequest: null, wikiProjectId: null, merchants: [], merchantId: null, merchantGeneration: 0, merchantRefreshGeneration: 0, deviceVenue: { scope: '', items: [], selectedId: null }, page: 'overview', sequence: 0, timer: null, challenge: null, loginGeneration: 0, filters: { devices: { page: 1, search: '' }, orders: { page: 1, search: '', status: '' }, users: { page: 1, search: '', scope: 'employees' } } };
 function resetRentalRecordFilters() {
   state.filters['rental-events'] = { page: 1, search: '', event: '', rentalId: '' };
   state.filters.renters = { page: 1, search: '', deviceUuid: '', deviceSn: '' };
@@ -40,15 +41,17 @@ const rentalEventLabels = {
   REFUND_EXCEPTION: ['退款异常', 'amber'],
 };
 let dialogSequence = 0;
-const pages = { wiki: ['基辅号 AR Wiki', 'WIKI', '查看点位、素材与团队资料。'], overview: ['运营总览', 'OVERVIEW', '设备与租赁状态，一目了然。'], venues: ['场地', 'VENUES', '场地隶属当前商户，设备按所属场地的租金与押金收费。'], devices: ['设备管理', 'DEVICES', '设备绑定本商户场地，商户归属由场地继承；管理设备租赁开关。'], orders: ['租赁订单', 'RENTALS', '查看当前商户租赁记录及服务端确认的支付、退款状态。'], 'rental-events': ['租赁日志', 'RENTAL LOG', '查看当前商户的设备预留、支付、归还和退款事件。'], renters: ['历史租客', 'RENTERS', '查看在当前商户开始过租赁的用户。'], users: ['权限管理', 'ACCESS', '按当前商户及权限管理用户身份。'], merchants: ['商户管理', 'MERCHANTS', '管理商户资料及收款配置，统一使用平台小程序入口。'], branding: ['品牌设置', 'BRANDING', '设置本商户通用的小程序显示名称与 Logo。'] };
+const pages = { wiki: ['Wiki', 'WIKI', '选择项目，查找点位、吉祥物和制作资料。'], overview: ['运营总览', 'OVERVIEW', '设备与租赁状态，一目了然。'], venues: ['场地', 'VENUES', '场地隶属当前商户，设备按所属场地的租金与押金收费。'], devices: ['设备管理', 'DEVICES', '设备绑定本商户场地，商户归属由场地继承；管理设备租赁开关。'], orders: ['租赁订单', 'RENTALS', '查看当前商户租赁记录及服务端确认的支付、退款状态。'], 'rental-events': ['租赁日志', 'RENTAL LOG', '查看当前商户的设备预留、支付、归还和退款事件。'], renters: ['历史租客', 'RENTERS', '查看在当前商户开始过租赁的用户。'], users: ['权限管理', 'ACCESS', '按当前商户及权限管理用户身份。'], merchants: ['商户管理', 'MERCHANTS', '管理商户资料及收款配置，统一使用平台小程序入口。'], branding: ['品牌设置', 'BRANDING', '设置本商户通用的小程序显示名称与 Logo。'] };
 const roles = {
   user: { label: '普通用户', rank: 0, description: '可以租赁设备、查询自己的订单与退款进度，不能管理设备或办理退款。' },
+  developer: { label: '开发者', rank: 0.5, description: '可在 Web 后台查看全部 Wiki 内容，无需归属商户。' },
   manager: { label: '设备管理员', rank: 1, description: '可在所属商户选择景点并查看该景点设备；在小程序管理设备、确认归还及退款。' },
   adminer: { label: '商户管理员', rank: 2, description: '管理所属商户的设备和业务，可授权普通用户成为设备管理员或商户管理员，也可撤销本商户设备管理员的权限。' },
-  root: { label: 'ROOT · 超级管理员', rank: 3, description: '最高管理权限，可将其他非 ROOT 账号设为普通用户、设备管理员或商户管理员。ROOT 身份仅由指定手机号验证确认，此页面不能授予或修改。' },
+  root: { label: 'ROOT · 超级管理员', rank: 3, description: '最高管理权限，可将其他非 ROOT 账号设为普通用户、开发者、设备管理员或商户管理员。ROOT 身份仅由指定手机号验证确认，此页面不能授予或修改。' },
 };
 const roleLabel = role => (Object.hasOwn(roles, role) ? roles[role] : roles.user).label;
 const canUseAdmin = role => ['manager', 'adminer', 'root'].includes(role);
+const canEnterAdmin = role => role === 'developer' || canUseAdmin(role);
 const canManageUsers = role => ['adminer', 'root'].includes(role);
 const canManageVenues = role => ['adminer', 'root'].includes(role);
 const canManageBranding = role => ['adminer', 'root'].includes(role);
@@ -56,6 +59,7 @@ const canViewRenters = role => ['adminer', 'root'].includes(role);
 const brandingThemes = { aero: ['晴空蓝', '清爽明亮，轻盈科技感'], forest: ['森林绿', '自然安静，适合户外场景'], sunset: ['落日橙', '温暖活力，适合文旅体验'], ink: ['曜石黑', '深色界面，简洁沉稳'] };
 function isRentalRecordsPage(page) { return page === 'rental-events' || page === 'renters'; }
 function canOpenPage(page) {
+  if (state.user?.role === 'developer') return page === 'wiki';
   if (!Object.hasOwn(pages, page)) return false;
   if (page === 'wiki') return canOpenWiki();
   if (page === 'rental-events') return canUseAdmin(state.user?.role);
@@ -64,9 +68,13 @@ function canOpenPage(page) {
   if (page === 'branding') return canManageBranding(state.user?.role);
   return true;
 }
+function defaultPage() { return state.user?.role === 'developer' ? 'wiki' : 'overview'; }
+function wikiProjectFromUrl() {
+  return location.hash.match(/^#wiki\/([a-z][a-z0-9-]{0,47})$/)?.[1] || null;
+}
 function pageFromUrl() {
-  const page = location.hash.slice(1);
-  return canOpenPage(page) ? page : 'overview';
+  const page = wikiProjectFromUrl() ? 'wiki' : location.hash.slice(1);
+  return canOpenPage(page) ? page : defaultPage();
 }
 function isPhoneLookup(page) { return page === 'users' && state.user?.role === 'adminer' && state.filters.users.scope === 'phone'; }
 function managementMerchantId() {
@@ -85,13 +93,16 @@ function urlMerchantId() {
   const id = Number(values[0]);
   return values.length === 1 && /^[1-9]\d*$/.test(values[0]) && Number.isSafeInteger(id) ? id : null;
 }
-function syncMerchantUrl() {
+function syncAdminUrl() {
   const id = managementMerchant()?.id;
   const url = new URL(location.href);
   const values = url.searchParams.getAll('merchantId');
-  if (id ? values.length === 1 && values[0] === String(id) : !values.length) return;
+  const merchantMatches = id ? values.length === 1 && values[0] === String(id) : !values.length;
+  const needsWikiHash = state.user?.role === 'developer' && url.hash !== '#wiki' && !wikiProjectFromUrl();
+  if (merchantMatches && !needsWikiHash) return;
   if (id) url.searchParams.set('merchantId', String(id));
   else url.searchParams.delete('merchantId');
+  if (needsWikiHash) url.hash = '#wiki';
   history.replaceState(history.state, '', url);
 }
 function merchantLabel(merchant) { return (merchant.name || '商户 #' + merchant.id) + '（' + (merchant.code ? merchant.code + ' / ' : '') + 'ID ' + merchant.id + '）'; }
@@ -109,12 +120,14 @@ function renderManagerVenuePrompt(content) {
 function merchantParentTitle() { return state.user?.role === 'root' ? '商户管理' : '我的商户'; }
 function applyManagementSession(session) {
   state.user = session.user;
-  state.wikiAccess = null; state.wikiRequest = null;
+  state.wikiProjects = []; state.wikiRequest = null; state.wikiProjectId = null;
   userLookupPhone = '';
   resetRentalRecordFilters();
   if (state.filters.users.scope === 'phone' || session.user.role !== 'root') state.filters.users.scope = 'employees';
   // Root has no staff membership; the session merchant is the entry's default scope.
-  const merchant = session.user.role === 'root' ? session.merchant : Object.hasOwn(session, 'managementMerchant') ? session.managementMerchant : session.merchant;
+  let merchant = null;
+  if (session.user.role === 'root') merchant = session.merchant;
+  else if (session.user.role !== 'developer') merchant = Object.hasOwn(session, 'managementMerchant') ? session.managementMerchant : session.merchant;
   state.managementMerchant = session.user.role === 'root' ? null : merchant || null;
   state.merchants = [];
   state.merchant = merchant || null; state.merchantId = merchant?.id || null; state.merchantGeneration++;
@@ -125,7 +138,7 @@ function changeManagementMerchant(merchant) {
   state.merchant = merchant; state.merchantId = merchant?.id ?? null;
   for (const filters of Object.values(state.filters)) filters.page = 1;
   resetRentalRecordFilters();
-  syncMerchantUrl(); renderMerchantContext();
+  syncAdminUrl(); renderMerchantContext();
 }
 function selectManagementMerchant(merchant) {
   if (state.user?.role !== 'root' || !state.merchants.some(value => value.id === merchant?.id) || !Number.isSafeInteger(merchant?.id) || merchant.id < 1) return false;
@@ -140,7 +153,7 @@ function openMerchantVenues(merchant = managementMerchant()) {
 function assignableRoles(actor, target) {
   if (!actor || !target || String(actor.id) === String(target.id) || target.role === 'root' || !Object.hasOwn(roles, target.role)) return [];
   let allowed = [];
-  if (actor.role === 'root') allowed = ['user', 'manager', 'adminer'];
+  if (actor.role === 'root') allowed = ['user', 'manager', 'adminer', 'developer'];
   if (actor.role === 'adminer' && target.role === 'manager') allowed = ['user', 'manager'];
   if (actor.role === 'adminer' && target.role === 'user' && Array.isArray(target.allowedRoles)) allowed = ['manager', 'adminer'];
   return Array.isArray(target.allowedRoles) ? allowed.filter(role => target.allowedRoles.includes(role)) : allowed;
@@ -180,10 +193,10 @@ function toast(text) { document.querySelector('.toast')?.remove(); const node = 
 function stopPolling() { clearTimeout(state.timer); state.timer = null; }
 async function api(path, options = {}) {
   if (options.method && options.method !== 'GET' && !path.startsWith(AUTH)) await requireClientProtocol();
-  const { beforeDispatch, requestCurrent, ...requestOptions } = options;
+  const { beforeDispatch, requestCurrent, merchantScoped = true, ...requestOptions } = options;
   if (beforeDispatch) beforeDispatch();
   let response;
-    try { response = await fetch(API + path, { credentials: 'same-origin', cache: 'no-store', ...requestOptions, headers: { Accept: 'application/json', 'X-Client-Protocol': String(CLIENT_PROTOCOL), 'X-Client-Version': clientBuild, ...(options.method ? { 'Content-Type': 'application/json' } : {}), ...(managementMerchantId() && !path.startsWith(AUTH) && !path.startsWith('/rental/admin/merchants') ? { 'X-Merchant-Id': String(managementMerchantId()) } : {}), ...options.headers } }); }
+    try { response = await fetch(API + path, { credentials: 'same-origin', cache: 'no-store', ...requestOptions, headers: { Accept: 'application/json', 'X-Client-Protocol': String(CLIENT_PROTOCOL), 'X-Client-Version': clientBuild, ...(options.method ? { 'Content-Type': 'application/json' } : {}), ...(merchantScoped && managementMerchantId() && !path.startsWith(AUTH) && !path.startsWith('/rental/admin/merchants') ? { 'X-Merchant-Id': String(managementMerchantId()) } : {}), ...options.headers } }); }
   catch { throw new Error('网络连接失败，请检查网络后重试'); }
   let data;
   try { data = await response.json(); } catch { throw new Error('服务响应无效，请稍后重试'); }
@@ -216,7 +229,7 @@ async function boot() {
   requireClientProtocol().catch(error => toast(error.message));
   try {
     const result = await api(AUTH + '/session');
-    if (!result.user || !canUseAdmin(result.user.role)) throw new Error('当前账号没有管理权限');
+    if (!result.user || !canEnterAdmin(result.user.role)) throw new Error('当前账号没有管理权限');
     await enterManagementSession(result);
   } catch (error) {
     if (error.status === 401) return showLogin();
@@ -234,7 +247,7 @@ async function enterManagementSession(session) {
   applyManagementSession(session);
   if (state.user.role === 'adminer' && managementMerchantId()) {
     const wikiLogin = state.loginGeneration;
-    try { await refreshWikiAccess(); } catch { /* Keep the rest of Admin available. */ }
+    try { await refreshWikiProjects(); } catch { /* Keep the rest of Admin available. */ }
     if (wikiLogin !== state.loginGeneration || !state.user) return;
   }
   if (state.user.role !== 'root' || urlMerchantId() === undefined) return shell();
@@ -254,7 +267,7 @@ async function enterManagementSession(session) {
   if (unavailable) toast('链接中的商户不可用，请重新选择');
 }
 function showLogin(reason = '') {
-  state.wikiAccess = null; state.wikiRequest = null;
+  state.wikiProjects = []; state.wikiRequest = null; state.wikiProjectId = null;
   userLookupPhone = '';
   resetRentalRecordFilters();
   document.title = '微信扫码登录 · AR设备租赁';
@@ -317,7 +330,7 @@ async function startChallenge(generation, ui) {
 }
 function completeLogin(session, current) {
   if (!current()) return;
-  if (!session.user || !canUseAdmin(session.user.role)) throw new Error('当前账号没有管理权限');
+  if (!session.user || !canEnterAdmin(session.user.role)) throw new Error('当前账号没有管理权限');
   stopPolling(); state.loginGeneration++;
   return enterManagementSession(session);
 }
@@ -366,6 +379,7 @@ async function pollChallenge(challenge, current, ui) {
 }
 function shell(merchantsReady = false) {
   state.loginGeneration++; stopPolling();
+  const wikiOnly = state.user.role === 'developer';
   const shellNode = el('div', 'shell');
   const sidebar = el('aside', 'sidebar');
   const nav = el('nav', 'nav'); nav.setAttribute('aria-label', '管理后台导航');
@@ -388,13 +402,15 @@ function shell(merchantsReady = false) {
     wikiLink.hidden = !canOpenWiki();
     nav.append(wikiLink);
   }
-  const merchantGroup = el('div', 'nav-group'); merchantGroup.setAttribute('aria-label', merchantParentTitle());
-  const merchantLink = navLink('merchants', 'settings', merchantParentTitle()); merchantLink.classList.add('nav-parent');
-  const subnav = el('div', 'subnav'); subnav.setAttribute('aria-label', merchantParentTitle() + '子导航');
-  const venuesLink = navLink('venues', 'chevron-right', '场地'); venuesLink.classList.add('venue-nav'); venuesLink.dataset.parent = 'merchants';
-  append(subnav, el('span', 'nav-merchant-scope'), venuesLink);
-  if (canManageBranding(state.user.role)) { const link = navLink('branding', 'settings', '品牌设置'); link.classList.add('venue-nav'); subnav.append(link); }
-  append(merchantGroup, merchantLink, subnav); nav.append(merchantGroup);
+  if (!wikiOnly) {
+    const merchantGroup = el('div', 'nav-group'); merchantGroup.setAttribute('aria-label', merchantParentTitle());
+    const merchantLink = navLink('merchants', 'settings', merchantParentTitle()); merchantLink.classList.add('nav-parent');
+    const subnav = el('div', 'subnav'); subnav.setAttribute('aria-label', merchantParentTitle() + '子导航');
+    const venuesLink = navLink('venues', 'chevron-right', '场地'); venuesLink.classList.add('venue-nav'); venuesLink.dataset.parent = 'merchants';
+    append(subnav, el('span', 'nav-merchant-scope'), venuesLink);
+    if (canManageBranding(state.user.role)) { const link = navLink('branding', 'settings', '品牌设置'); link.classList.add('venue-nav'); subnav.append(link); }
+    append(merchantGroup, merchantLink, subnav); nav.append(merchantGroup);
+  }
   const sidebarFoot = el('div', 'sidebar-foot'); append(sidebarFoot, icon('shield', 'white'), el('span', '', roleLabel(state.user.role)));
   append(sidebar, brand(), el('div', 'nav-label', '管理工作台'), nav, sidebarFoot);
   const work = el('div', 'workspace');
@@ -404,12 +420,15 @@ function shell(merchantsReady = false) {
   const date = el('time', 'topbar-date', new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())); date.dateTime = date.textContent;
   const accountName = el('div', 'account-name');
   append(accountName, el('div', '', state.user.nickname || '管理员 #' + state.user.id), el('div', '', roleLabel(state.user.role)));
-  const merchantContext = el('div', 'merchant-context'); merchantContext.id = 'merchant-context';
-  append(account, merchantContext, date, userAvatar(state.user, 'account-avatar'), accountName, button('退出', logout, 'text-button', 'logout'));
+  if (!wikiOnly) {
+    const merchantContext = el('div', 'merchant-context'); merchantContext.id = 'merchant-context';
+    account.append(merchantContext);
+  }
+  append(account, date, userAvatar(state.user, 'account-avatar'), accountName, button('退出', logout, 'text-button', 'logout'));
   const main = el('main', 'content'); main.id = 'main-content';
   append(top, crumb, account); append(work, top, main); append(shellNode, sidebar, work); app.replaceChildren(shellNode);
   state.page = pageFromUrl();
-  syncMerchantUrl(); renderMerchantContext();
+  syncAdminUrl(); renderMerchantContext();
   if (state.user.role === 'root' && !merchantsReady && state.page !== 'merchants') refreshMerchants().catch(() => { if (state.user) toast('商户列表暂时无法加载，请在商户管理中重试'); });
   loadPage({ merchantsReady });
 }
@@ -428,8 +447,9 @@ function handleLocationChange() {
     const merchant = state.merchants.find(value => value.id === id) || null;
     changeManagementMerchant(merchant);
     if (!merchant) toast('链接中的商户不可用，请重新选择');
-  } else syncMerchantUrl();
-  if (state.page === page && !merchantChanged) return;
+  } else syncAdminUrl();
+  if (state.page === page && !merchantChanged &&
+    (page !== 'wiki' || state.wikiProjectId === wikiProjectFromUrl())) return;
   state.page = page;
   return loadPage();
 }
@@ -438,44 +458,52 @@ window.addEventListener('popstate', handleLocationChange);
 function navigate(page) { if (!canOpenPage(page)) return; if (location.hash === '#' + page) { state.page = page; loadPage(); } else location.hash = page; }
 
 function wikiEligibleRole(role) {
-  return role === 'root' || role === 'adminer';
+  return role === 'root' || role === 'adminer' || role === 'developer';
 }
 function canOpenWiki() {
-  return state.user?.role === 'root' || state.user?.role === 'adminer' && state.wikiAccess?.canRead === true;
+  const role = state.user?.role;
+  return role === 'root' || wikiEligibleRole(role) && state.wikiProjects.length > 0;
+}
+function wikiAccessNotice() {
+  return el('p', 'notice', '当前账号暂无 Wiki 访问权限。请联系管理员核对授权，或刷新后重试。');
 }
 function renderWikiNav() {
   const link = document.querySelector('#wiki-nav');
   const allowed = canOpenWiki();
   if (link) link.hidden = !allowed;
-  if (state.page === 'wiki' && !allowed && state.user && document.querySelector('#main-content')) {
-    state.sequence++;
-    document.querySelector('#main-content').replaceChildren();
-    navigate('overview');
+  const main = document.querySelector('#main-content');
+  if (state.page !== 'wiki' || allowed || !state.user || !main) return;
+  if (state.user.role === 'developer') {
+    const content = main.querySelector('.wiki-page');
+    if (content) content.replaceChildren(wikiAccessNotice());
+    return;
   }
+  state.sequence++;
+  main.replaceChildren();
+  navigate('overview');
 }
-function refreshWikiAccess({ force = false } = {}) {
+function refreshWikiProjects() {
   const actor = state.user;
-  if (!wikiEligibleRole(actor?.role)) return Promise.resolve(null);
+  if (!wikiEligibleRole(actor?.role)) return Promise.resolve([]);
   const login = state.loginGeneration;
-  if (!force && state.wikiRequest?.login === login) return state.wikiRequest.promise;
+  if (state.wikiRequest?.login === login) return state.wikiRequest.promise;
   const request = { login };
   const current = () => state.wikiRequest === request && state.user === actor && state.loginGeneration === login;
   state.wikiRequest = request;
-  request.promise = api(WIKI_ACCESS, { requestCurrent: current }).then(result => {
+  request.promise = api(WIKI_PROJECTS, { requestCurrent: current }).then(result => {
     if (!current()) return null;
-    if (typeof result?.canRead !== 'boolean' || actor.role === 'root' && (!Array.isArray(result.merchants) ||
-      result.merchantId !== null && (!Number.isSafeInteger(result.merchantId) || result.merchantId < 1))) {
-      throw new Error('Wiki 权限响应无效，请重试。');
+    const projects = result?.items;
+    if (!Array.isArray(projects) || projects.some(item =>
+      !wikiProjectIdPattern.test(item?.id || '') || typeof item.title !== 'string' || typeof item.subtitle !== 'string') ||
+      new Set(projects.map(item => item.id)).size !== projects.length) {
+      throw new Error('Wiki 项目列表响应无效，请重试。');
     }
-    const merchants = actor.role === 'root'
-      ? result.merchants.filter(item => item && Number.isSafeInteger(item.id) && item.id > 0)
-      : [];
-    state.wikiAccess = { canRead: result.canRead, merchantId: actor.role === 'root' ? result.merchantId : null, merchants };
+    state.wikiProjects = projects;
     renderWikiNav();
-    return state.wikiAccess;
+    return projects;
   }).catch(error => {
     if (!current()) return null;
-    state.wikiAccess = null;
+    state.wikiProjects = [];
     renderWikiNav();
     throw error;
   }).finally(() => {
@@ -487,12 +515,17 @@ function refreshWikiInOpenShell() {
   const role = state.user?.role;
   if (document.visibilityState === 'hidden' || !wikiEligibleRole(role) || role === 'root' && state.page !== 'wiki' ||
     !document.querySelector('#main-content')) return;
-  const before = state.wikiAccess;
+  const before = state.wikiProjects.map(project => project.id).join(',');
   const sequence = state.sequence;
-  return refreshWikiAccess().then(access => {
-    if (!access || state.page !== 'wiki' || sequence !== state.sequence || !canOpenWiki()) return;
-    if (before?.canRead !== access.canRead || before?.merchantId !== access.merchantId) return loadPage();
-  }).catch(() => {});
+  return refreshWikiProjects().then(projects => {
+    if (!projects || state.page !== 'wiki' || sequence !== state.sequence) return;
+    if (state.wikiProjectId && !projects.some(project => project.id === state.wikiProjectId) ||
+      before !== projects.map(project => project.id).join(',')) return loadPage({ wikiProjects: projects });
+  }).catch(() => {
+    if (state.page !== 'wiki' || sequence !== state.sequence) return;
+    const content = document.querySelector('#main-content .wiki-page');
+    if (content) content.replaceChildren(wikiAccessNotice());
+  });
 }
 function startWikiRefresh() {
   if (!wikiChannel && typeof BroadcastChannel === 'function') {
@@ -506,14 +539,14 @@ function startWikiRefresh() {
   window.setInterval?.(refreshWikiInOpenShell, 30_000);
 }
 function checkedWikiLinkPath(value) {
-  if (typeof value !== 'string' || !/^\/api\/v2\/rental\/wiki-share\/[0-9a-f]{64}\/$/.test(value)) {
+  if (typeof value !== 'string' || !/^\/api\/v2\/rental\/wiki-share\/(?:[a-z][a-z0-9-]{0,47}\/)?[0-9a-f]{64}\/$/.test(value)) {
     throw new Error('分享链接响应无效，请重试。');
   }
   const url = new URL(value, location.origin);
   if (url.origin !== location.origin) throw new Error('分享链接响应无效，请重试。');
   return url;
 }
-function renderWikiAssignment(access, current) {
+function renderWikiAssignment(access, current, projectUrl) {
   const card = el('section', 'card wiki-card'), form = el('form', 'wiki-form');
   const label = el('label', 'wiki-field'), select = el('select');
   label.append(el('span', '', 'Wiki 所属商户'), select);
@@ -538,7 +571,7 @@ function renderWikiAssignment(access, current) {
   select.addEventListener('change', refreshSave);
   refreshSave();
   append(form, label, save);
-  append(card, el('h2', '', 'Wiki 访问归属'), el('p', '', '指派后，该商户的商户管理员和 root 可在后台查看。更改或清除归属会使已有公开链接失效。'), form, status);
+  append(card, el('h2', '', 'Wiki 访问归属'), el('p', '', '指派后，该商户的商户管理员可访问本项目。更改或清除归属会使本项目现有的分享链接失效。'), form, status);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (!current() || state.user?.role !== 'root' || save.disabled) return;
@@ -548,7 +581,7 @@ function renderWikiAssignment(access, current) {
     refreshSave();
     status.replaceChildren();
     try {
-      await api(WIKI_ACCESS, { method: 'PUT', body: JSON.stringify({ merchantId }), requestCurrent: current });
+      await api(projectUrl + '/access', { method: 'PUT', body: JSON.stringify({ merchantId }), requestCurrent: current });
       wikiChannel?.postMessage('assignment-changed');
       if (!current()) return;
       toast('Wiki 归属已保存');
@@ -561,7 +594,8 @@ function renderWikiAssignment(access, current) {
   });
   return card;
 }
-function renderWikiSharing(current) {
+function renderWikiSharing(current, projectUrl) {
+  const linksPath = projectUrl + '/links';
   const card = el('section', 'card wiki-card'), header = el('div', 'wiki-card-heading');
   const list = el('ul', 'wiki-link-list'), created = el('div', 'wiki-created-link'), status = el('div', 'wiki-status');
   list.tabIndex = 0;
@@ -572,7 +606,7 @@ function renderWikiSharing(current) {
   const refresh = async () => {
     const call = ++revision;
     try {
-      const result = await api(WIKI_LINKS, { requestCurrent: current });
+      const result = await api(linksPath, { requestCurrent: current });
       if (!current() || call !== revision) return;
       if (!Array.isArray(result?.items)) throw new Error('分享链接列表响应无效，请重试。');
       list.replaceChildren(...result.items.map(item => {
@@ -586,7 +620,7 @@ function renderWikiSharing(current) {
           control.disabled = true;
           status.replaceChildren();
           try {
-            const result = await api(WIKI_LINKS + '/' + encodeURIComponent(id), { method: 'DELETE', requestCurrent: current });
+            const result = await api(linksPath + '/' + encodeURIComponent(id), { method: 'DELETE', requestCurrent: current });
             if (!current()) return;
             if (result?.success !== true) throw new Error('分享链接撤销结果无效，请刷新后重试。');
             if (created.dataset.wikiLinkId === id) { created.replaceChildren(); delete created.dataset.wikiLinkId; }
@@ -609,7 +643,7 @@ function renderWikiSharing(current) {
     control.disabled = true;
     status.replaceChildren();
     try {
-      const result = await api(WIKI_LINKS, { method: 'POST', body: '{}', requestCurrent: current });
+      const result = await api(linksPath, { method: 'POST', body: '{}', requestCurrent: current });
       if (!current()) return;
       const url = checkedWikiLinkPath(result?.urlPath);
       if (result?.id === undefined || result?.id === null || !Number.isFinite(new Date(result.expiresAt).getTime())) {
@@ -649,26 +683,79 @@ function renderWikiSharing(current) {
 function rowActions(...children) {
   return append(el('div', 'wiki-actions'), ...children);
 }
-async function renderWikiPage(content, sequence) {
-  const isOpen = () => sequence === state.sequence && state.page === 'wiki' && !!state.user && canOpenWiki();
-  const access = await refreshWikiAccess({ force: true });
-  if (!isOpen() || !access) return;
-  const root = state.user.role === 'root';
-  const current = () => isOpen() && (root ? state.user.role === 'root' : state.wikiAccess?.canRead === true);
-  const sections = [];
-  if (root) sections.push(renderWikiAssignment(access, current));
-  if (root || access.canRead) sections.push(renderWikiSharing(current));
-  if (access.canRead) {
-    const frame = el('iframe', 'wiki-frame');
-    frame.setAttribute('title', '基辅号 AR 团队 Wiki');
-    frame.setAttribute('referrerpolicy', 'no-referrer');
-    frame.setAttribute('src', '/api/v2/rental/admin/wiki/');
-    sections.push(frame);
-  } else {
-    sections.push(el('p', 'notice', 'Wiki 尚未开放。请确认商户归属后刷新。'));
+function renderWikiCatalog(projects) {
+  const list = el('ul', 'wiki-projects');
+  list.setAttribute('aria-label', '可访问的项目');
+  for (const project of projects) {
+    const link = el('a', 'wiki-project-card');
+    link.href = '#wiki/' + project.id;
+    link.dataset.projectId = project.id;
+    const cover = el('img', 'wiki-project-cover');
+    cover.src = WIKI_PROJECT_FILES + project.id + '/media/assets/cover.webp';
+    cover.alt = '';
+    cover.decoding = 'async';
+    const text = append(el('div', 'wiki-project-text'), el('h2', '', project.title),
+      el('p', '', project.subtitle), el('span', 'wiki-project-action', '打开项目 Wiki'));
+    append(list, append(el('li'), append(link, cover, text)));
   }
+  return projects.length ? list : wikiAccessNotice();
+}
+async function renderWikiPage(content, sequence, cachedProjects) {
+  const actor = state.user;
+  const isOpen = () => sequence === state.sequence && state.page === 'wiki' && state.user === actor;
+  const selectedId = state.wikiProjectId;
   content.classList.add('wiki-page');
-  content.replaceChildren(...sections);
+  const projects = cachedProjects ?? await refreshWikiProjects();
+  if (!projects || !isOpen()) return;
+  const project = projects.find(item => item.id === selectedId);
+  if (!project) {
+    if (selectedId) {
+      const url = new URL(location.href);
+      url.hash = '#wiki';
+      history.replaceState(history.state, '', url);
+      state.wikiProjectId = null;
+    }
+    const title = document.querySelector('#main-content .page-heading');
+    if (title) title.hidden = false;
+    content.replaceChildren(renderWikiCatalog(projects));
+    return;
+  }
+  const current = () => isOpen() && state.wikiProjects.some(item => item.id === project.id);
+  const back = el('a', 'secondary wiki-back', '返回项目列表');
+  back.href = '#wiki';
+  const bar = append(el('div', 'wiki-detail-bar'), back);
+  const frame = el('iframe', 'wiki-frame');
+  frame.setAttribute('title', project.title + ' 项目 Wiki');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.setAttribute('src', WIKI_PROJECT_FILES + project.id + '/');
+  if (actor.role !== 'root' && actor.role !== 'adminer') {
+    content.replaceChildren(bar, frame);
+    return;
+  }
+  const projectUrl = WIKI_PROJECTS + '/' + project.id;
+  const settings = append(el('details', 'wiki-project-settings'), el('summary', '', '项目访问与分享'));
+  content.replaceChildren(bar, settings, frame);
+  try {
+    const access = await api(projectUrl + '/access', { requestCurrent: current });
+    if (!current()) return;
+    if (access?.canRead !== true) {
+      const allowed = state.wikiProjects.filter(item => item.id !== project.id);
+      state.wikiProjects = allowed;
+      renderWikiNav();
+      if (isOpen()) return loadPage({ wikiProjects: allowed });
+      return;
+    }
+    if (actor.role === 'root') {
+      const merchants = Array.isArray(access.merchants) ? access.merchants.filter(item => item && Number.isSafeInteger(item.id) && item.id > 0) : null;
+      if (!merchants || access.merchantId !== null && (!Number.isSafeInteger(access.merchantId) || access.merchantId < 1)) {
+        throw new Error('项目权限响应无效，请重试。');
+      }
+      settings.append(renderWikiAssignment({ ...access, merchants }, current, projectUrl));
+    }
+    settings.append(renderWikiSharing(current, projectUrl));
+  } catch (error) {
+    if (current()) settings.append(message(error.message));
+  }
 }
 
 function heading(page) {
@@ -685,7 +772,7 @@ function heading(page) {
     if (page === 'venues' && scope && canManageVenues(state.user.role)) actions.append(button('新建场地', () => venueDialog(), '', 'plus'));
     if (page === 'branding' && scope) actions.append(button('重新加载', () => loadPage(), 'secondary', 'refresh'));
     node.append(actions);
-  } else node.append(button('刷新数据', () => loadPage(), 'secondary', 'refresh'));
+  } else node.append(button(page === 'wiki' ? '刷新项目' : '刷新数据', () => loadPage(), 'secondary', 'refresh'));
   return node;
 }
 function renderPageBreadcrumb(page) {
@@ -696,10 +783,11 @@ function renderPageBreadcrumb(page) {
   breadcrumb.replaceChildren(parent, document.createTextNode(' / ' + (managementMerchant()?.name || '请选择商户') + ' / ' + pages[page][0]));
 }
 
-async function loadPage({ merchantsReady = false } = {}) {
+async function loadPage({ merchantsReady = false, wikiProjects } = {}) {
   if (!state.user) return;
-  if (!canOpenPage(state.page)) state.page = 'overview';
+  if (!canOpenPage(state.page)) state.page = defaultPage();
   const page = state.page;
+  state.wikiProjectId = page === 'wiki' ? wikiProjectFromUrl() : null;
   if (page !== 'users') userLookupPhone = '';
   const sequence = ++state.sequence;
   const selectedMerchantId = managementMerchantId();
@@ -721,11 +809,14 @@ async function loadPage({ merchantsReady = false } = {}) {
   renderPageBreadcrumb(page); document.title = (page === 'venues' ? merchantParentTitle() + ' / ' + merchantName() + ' / 场地' : page === 'merchants' ? merchantParentTitle() : pages[page][0]) + ' · AR设备租赁';
   const content = el('section'); content.setAttribute('aria-label', pages[page][0]);
   const loading = el('div', 'loading'); loading.setAttribute('role', 'status'); append(loading, el('span', 'spin'), document.createTextNode('正在加载数据…'));
-  main.replaceChildren(heading(page), content); content.append(loading);
+  const title = heading(page);
+  title.hidden = page === 'wiki' && state.wikiProjectId !== null;
+  main.replaceChildren(title, content);
+  content.append(loading);
   if (!['merchants', 'wiki'].includes(page) && !managementMerchant()) { content.replaceChildren(el('p', 'notice', rentalRecords ? '请先选择要查询的商户。' : '请先选择所属商户；场地与设备必须在商户下管理。'), button('前往' + merchantParentTitle(), () => navigate('merchants'), 'secondary')); return; }
   try {
     if (page === 'wiki') {
-      await renderWikiPage(content, sequence);
+      await renderWikiPage(content, sequence, wikiProjects);
     } else if (page === 'merchants') {
       if (state.user.role === 'root' && !merchantsReady) await refreshMerchants();
       if (sequence === state.sequence && state.user) renderMerchants(content);
@@ -879,7 +970,7 @@ function renderToolbar(page, result) {
   }
   if (page === 'users' && canManageUsers(state.user.role)) {
     const scope = el('select'); scope.setAttribute('aria-label', '用户管理范围');
-    const alternative = state.user.role === 'root' ? ['platform', '未分配商户的消费者'] : ['phone', '按手机号查找普通用户'];
+    const alternative = state.user.role === 'root' ? ['platform', '平台账号（普通用户和开发者）'] : ['phone', '按手机号查找普通用户'];
     for (const [value, label] of [['employees', '本商户员工'], alternative]) { const option = el('option', '', label); option.value = value; scope.append(option); }
     scope.value = state.filters.users.scope;
     scope.addEventListener('change', () => {
@@ -942,7 +1033,7 @@ function renderList(content, page, result, snapshot) {
   content.replaceChildren(...(page === 'devices' ? [deviceScope, card] : [card]));
   if (page === 'orders') content.append(el('p', 'footer-note', '此处仅查看订单。办理归还、退款和异常处理请使用小程序；支付与退款状态以服务端校验为准。'));
   if (page === 'users') {
-    const note = state.user.role === 'root' ? '你可以将其他非 ROOT 账号设为普通用户、设备管理员或商户管理员。当前账号不能修改自己的身份。' : phoneLookup ? '查到的普通用户可授权为本商户的设备管理员或商户管理员。' : '你可以撤销本商户设备管理员的权限。当前账号及其他商户管理员的身份受保护。';
+    const note = state.user.role === 'root' ? '你可以将其他非 ROOT 账号设为普通用户、开发者、设备管理员或商户管理员。当前账号不能修改自己的身份。' : phoneLookup ? '查到的普通用户可授权为本商户的设备管理员或商户管理员。' : '你可以撤销本商户设备管理员的权限。当前账号及其他商户管理员的身份受保护。';
     content.append(el('p', 'footer-note', note));
   }
 }
@@ -1029,7 +1120,7 @@ function userRow(user, lookupPhone = '') {
   const row = el('tr');
   const phone = verifiedUserPhone(user);
   const phoneCell = lookupPhone ? null : textCell(phone || '未授权手机号', phone ? '微信已验证' : '需本人在小程序授权');
-  append(row, userCell(user, !lookupPhone), phoneCell, append(el('td'), badge(user.role, { root: [roleLabel('root'), 'green'], adminer: [roleLabel('adminer'), 'blue'], manager: [roleLabel('manager'), 'blue'], user: [roleLabel('user'), ''] })));
+  append(row, userCell(user, !lookupPhone), phoneCell, append(el('td'), badge(user.role, { root: [roleLabel('root'), 'green'], adminer: [roleLabel('adminer'), 'blue'], manager: [roleLabel('manager'), 'blue'], developer: [roleLabel('developer'), 'blue'], user: [roleLabel('user'), ''] })));
   const actions = el('td');
   const protectedLabel = user.role === 'root' ? 'ROOT 身份受保护' : String(user.id) === String(state.user.id) ? '当前账号' : user.role === 'adminer' ? '同级身份受保护' : '不可修改';
   const hasLookup = state.user.role !== 'adminer' || user.role !== 'user' || Boolean(lookupPhone);
@@ -1644,7 +1735,7 @@ async function refreshMerchants({ restoreFromUrl = false } = {}) {
     const lostRentalScope = state.merchantId && isRentalRecordsPage(state.page);
     if (state.merchantId) { if (state.page !== 'merchants') state.sequence++; state.merchantGeneration++; }
     state.merchant = null; state.merchantId = null;
-    syncMerchantUrl();
+    syncAdminUrl();
     if (lostRentalScope) {
       resetRentalRecordFilters();
       document.querySelectorAll('dialog').forEach(dialog => dialog.close());
@@ -1863,7 +1954,7 @@ function roleDialog(user, lookupPhone = '') {
   const assignedMerchant = managementMerchant();
   const ui = formDialog('管理用户身份', '确认变更');
   const currentDraft = () => ui.node.open && state.user?.id === actorId && state.user?.role === actorRole && state.loginGeneration === loginGeneration && state.merchantGeneration === merchantGeneration && (!promotingUser || validLookup() && assignedMerchant?.id === managementMerchantId());
-  const roleCopy = root ? '选择所属商户与身份后直接生效，无需员工确认。历史订单与资金记录保留原商户归属。' : promotingUser ? '请选择要授予的本商户身份。' : '设为普通用户后将撤销本商户的设备管理权限。';
+  const roleCopy = root ? '身份变更确认后直接生效。设备管理员与商户管理员需选择所属商户。历史订单与资金记录保留原商户归属。' : promotingUser ? '请选择要授予的本商户身份。' : '设为普通用户后将撤销本商户的设备管理权限。';
   ui.form.append(el('p', 'role-copy', userIdentity(user, !promotingUser) + '当前身份：' + roleLabel(user.role) + '。' + roleCopy));
   const target = field(ui.form, '目标身份', { tag: 'select', required: true });
   if (promotingUser) { const option = el('option', '', '请选择目标身份'); option.value = ''; target.append(option); }
@@ -1872,7 +1963,7 @@ function roleDialog(user, lookupPhone = '') {
   let merchant;
   const merchantChoices = (state.merchants.length ? state.merchants : state.merchant ? [state.merchant] : []).filter(value => value.status === 'active');
   if (root) {
-    merchant = field(ui.form, '所属商户', { tag: 'select', required: true, help: '设备管理员与商户管理员仅管理所选商户；普通用户不保留员工归属。' });
+    merchant = field(ui.form, '所属商户', { tag: 'select', required: true, help: '设备管理员与商户管理员归属所选商户。' });
     const placeholder = el('option', '', merchantChoices.length ? '请选择所属商户' : '暂无可用商户，请先启用商户'); placeholder.value = ''; merchant.append(placeholder);
     for (const value of merchantChoices) { const option = el('option', '', merchantLabel(value)); option.value = String(value.id); merchant.append(option); }
     const preferred = merchantChoices.find(value => value.id === user.merchantId) || merchantChoices.find(value => value.id === state.merchantId);
@@ -1882,17 +1973,37 @@ function roleDialog(user, lookupPhone = '') {
   const effect = el('p', 'notice role-change-notice'); ui.form.append(effect);
   const reason = field(ui.form, '变更原因', { tag: 'textarea', maxLength: 255, rows: 3, required: true, placeholder: '填写授权、调整归属或撤销原因，将记录到操作审计' });
   const acknowledgement = el('label', 'checkbox-field'); const checked = el('input'); checked.type = 'checkbox'; checked.required = true;
-  append(acknowledgement, checked, el('span', '', root ? '我已核对目标账号、所属商户及身份权限。' : '我已核对目标账号及所选身份的权限范围。')); ui.form.append(acknowledgement); ui.ready();
-  const validMerchant = () => !root || target.value === 'user' || merchantChoices.some(value => value.id === Number(merchant.value));
-  const changed = () => allowed.includes(target.value) && (target.value !== user.role || root && target.value !== 'user' && Number(merchant.value) !== Number(user.merchantId));
+  const acknowledgementText = el('span');
+  append(acknowledgement, checked, acknowledgementText); ui.form.append(acknowledgement); ui.ready();
+  const globalRoleChange = () => root && (target.value === 'developer' || target.value === 'user' && user.role === 'developer');
+  const requiresMerchant = () => root && (target.value === 'manager' || target.value === 'adminer');
+  const validMerchant = () => !requiresMerchant() || merchantChoices.some(value => value.id === Number(merchant.value));
+  const changed = () => allowed.includes(target.value) && (target.value !== user.role || requiresMerchant() && Number(merchant.value) !== Number(user.merchantId));
   const update = () => {
     const next = Object.hasOwn(roles, target.value) ? roles[target.value] : null, hasChange = changed();
     const demotion = hasChange && next.rank < roles[user.role].rank;
     permission.textContent = next ? next.description : '请选择当前权限允许的身份。';
-    if (merchant) merchant.disabled = target.value === 'user';
-    const selected = root && merchantChoices.find(value => value.id === Number(merchant.value));
-    effect.textContent = !hasChange ? (root ? '选择新的身份或所属商户后，核对权限范围并填写变更原因。' : '选择目标身份后，核对权限范围并填写变更原因。') : '将从「' + roleLabel(user.role) + '」调整为「' + roleLabel(target.value) + '」。' + (root ? target.value === 'user' ? '确认后撤销员工归属。' : '所属商户：' + (selected ? selected.name : '待选择') + '。' : '') + (demotion ? '确认后，该账号的后续请求将立即按降低后的权限校验。' : '确认后直接生效，请只向可信任人员授权。');
-    ui.submit.querySelector('span').textContent = hasChange ? demotion ? '确认降低权限' : root ? '确认商户与身份' : '确认提升权限' : '确认变更';
+    const needsMerchant = requiresMerchant();
+    const global = globalRoleChange();
+    if (merchant) {
+      merchant.parentElement.hidden = global;
+      merchant.disabled = !needsMerchant;
+      merchant.required = needsMerchant;
+    }
+    acknowledgementText.textContent = root && !global ? '我已核对目标账号、所属商户及身份权限。' : '我已核对目标账号及所选身份的权限范围。';
+    const selected = needsMerchant && merchantChoices.find(value => value.id === Number(merchant.value));
+    let scope = '';
+    if (target.value === 'developer' && root) scope = '可访问全部 Wiki 内容。';
+    else if (global) scope = '确认后撤销开发者身份。';
+    else if (root && target.value === 'user') scope = '确认后撤销员工归属。';
+    else if (needsMerchant) scope = '所属商户：' + (selected ? selected.name : '待选择') + '。';
+    if (hasChange) {
+      const consequence = demotion ? '确认后，该账号的后续请求将立即按降低后的权限校验。' : '确认后直接生效，请只向可信任人员授权。';
+      effect.textContent = '将从「' + roleLabel(user.role) + '」调整为「' + roleLabel(target.value) + '」。' + scope + consequence;
+    } else {
+      effect.textContent = root && !global ? '选择新的身份或所属商户后，核对权限范围并填写变更原因。' : '选择目标身份后，核对权限范围并填写变更原因。';
+    }
+    ui.submit.querySelector('span').textContent = hasChange ? demotion ? '确认降低权限' : global ? '确认开发者授权' : root ? '确认商户与身份' : '确认提升权限' : '确认变更';
     ui.submit.classList.toggle('danger-button', demotion);
     ui.submit.disabled = !currentDraft() || !hasChange || !validMerchant() || !checked.checked;
   };
@@ -1904,16 +2015,18 @@ function roleDialog(user, lookupPhone = '') {
     if (!currentDraft()) { ui.error.textContent = '登录或商户范围已变化，请重新打开身份管理。'; return; }
     if (!assignableRoles(state.user, user).includes(nextRole) || !changed() || !validMerchant() || !checked.checked) { ui.error.textContent = '请重新核对所属商户、目标身份与权限范围'; return; }
     if (!reason.value.trim()) { ui.error.textContent = '请填写权限变更原因'; return; }
-    const path = '/rental/admin/users/' + encodeURIComponent(user.id) + (root ? '/merchant' : '/role');
+    const global = globalRoleChange();
+    const merchantAssignment = root && !global;
+    const path = '/rental/admin/users/' + encodeURIComponent(user.id) + (merchantAssignment ? '/merchant' : '/role');
     const payload = { role: nextRole, reason: reason.value.trim() };
-    if (root) payload.merchantId = nextRole === 'user' ? Number(user.merchantId || state.merchantId) : Number(merchant.value);
+    if (merchantAssignment) payload.merchantId = nextRole === 'user' ? Number(user.merchantId || state.merchantId) : Number(merchant.value);
     if (promotingUser) payload.phone = lookupPhone;
     ui.busy(true);
     try {
-      await api(path, { method: root ? 'POST' : 'PUT', body: JSON.stringify(payload), beforeDispatch: () => { if (!currentDraft()) throw new Error('登录或商户范围已变化，请重新打开身份管理。'); } });
+      await api(path, { method: merchantAssignment ? 'POST' : 'PUT', merchantScoped: !global, body: JSON.stringify(payload), beforeDispatch: () => { if (!currentDraft()) throw new Error('登录或商户范围已变化，请重新打开身份管理。'); } });
       if (!currentDraft()) return;
       if (promotingUser) userLookupPhone = '';
-      ui.node.close(); toast(root ? nextRole === 'user' ? '已撤销员工身份' : '所属商户与身份已更新' : '已调整为' + roleLabel(nextRole)); loadPage();
+      ui.node.close(); toast(merchantAssignment ? nextRole === 'user' ? '已撤销员工身份' : '所属商户与身份已更新' : '已调整为' + roleLabel(nextRole)); loadPage();
     } catch (error) { if (currentDraft()) ui.error.textContent = error.message; }
     finally { ui.busy(false); update(); }
   });

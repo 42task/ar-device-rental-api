@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { Database } from '../src/core/database';
 import { bootstrapRootByPhone, findUserByVerifiedPhone } from '../src/auth/admin';
 import { ApiError } from '../src/core/errors';
+import { loadAccountPermissions } from '../src/auth/identity';
 
 async function phoneFromStdin(): Promise<string> {
   const input = process.stdin;
@@ -47,8 +48,11 @@ async function main(): Promise<void> {
       const match = command === 'bootstrap-root' ? await bootstrapRootByPhone(db, phone!, appId) : await findUserByVerifiedPhone(db, phone!, appId);
       console.log(JSON.stringify({ maskedNumber: match.maskedNumber, role: match.role }));
     } else if (command === 'list-users' && args.length === 1) {
-      const users = await db.query('SELECT id,role,nickname,created_at FROM ar_user WHERE appid=? ORDER BY id DESC LIMIT 100', [appId]);
-      console.table(users);
+      const users = await db.query('SELECT id,role,merchant_id,nickname,created_at FROM ar_user WHERE appid=? ORDER BY id DESC LIMIT 100', [appId]);
+      const entries = await Promise.all(users.map(async user => ({
+        id: user.id, role: (await loadAccountPermissions(db, user)).role, nickname: user.nickname, created_at: user.created_at,
+      })));
+      console.table(entries);
     } else throw Error('Usage: admin.ts find-user-by-phone --phone-stdin');
   } finally { await db.close(); }
 }
